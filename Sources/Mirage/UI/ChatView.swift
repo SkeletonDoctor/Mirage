@@ -464,7 +464,7 @@ private struct StepList: View {
             ForEach(Array(steps.enumerated()), id: \.element.id) { index, step in
                 let startsRound = index == 0 || steps[index - 1].round != step.round
                 if startsRound, !step.lead.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    Text(step.lead).font(.system(size: 13)).foregroundStyle(Stage.sec).textSelection(.enabled)
+                    MarkdownText(text: step.lead)
                         .fixedSize(horizontal: false, vertical: true).padding(.top, index == 0 ? 0 : 6).padding(.bottom, 2)
                 }
                 StepRow(step: step)
@@ -560,7 +560,7 @@ private struct ApprovalCard: View {
             }
         }()
         let extra = !Set(args.keys).subtracting(shown).isEmpty || shown.isEmpty || shown.contains { !(args[$0] is String) }
-        let filesSeen = store.current?.messages.contains { $0.steps?.contains { $0.tool == .readFile || $0.tool == .runCommand } == true } ?? false
+        let filesSeen = store.current?.messages.contains { $0.steps?.contains { $0.tool?.seesFiles == true } == true } ?? false
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 8) {
                 Image(systemName: "hand.raised.fill").foregroundStyle(Stage.amber)
@@ -572,8 +572,8 @@ private struct ApprovalCard: View {
                 MonoBlock(text: text("command"), maxHeight: 170)
             case .writeFile:
                 field("File")
-                MonoBlock(text: text("path"), maxHeight: 60)
-                field("Content · \(text("content").count) characters. An existing file at this path is replaced.")
+                MonoBlock(text: (try? ToolRunner.allowed(text("path"), access: .current).path) ?? text("path"), maxHeight: 60)
+                field("Content · \(text("content").count) characters. If the file exists, the old version goes to the Trash.")
                 MonoBlock(text: text("content"), maxHeight: 150)
             case .webSearch:
                 field("These words are sent to DuckDuckGo")

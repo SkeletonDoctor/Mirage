@@ -143,7 +143,7 @@ final class ChatController {
                     var calls: [ToolCall] = []
                     var text = ""
                     var lastFlush = Date.distantPast
-                    let started = Date()
+                    var started: Date?                   // from the first word, so reading the prompt does not count
                     let stream = ChatEngine.shared.reply(to: fitted.kept, system: system, options: options, tools: schema)
                     for try await piece in stream {
                         if Task.isCancelled { break }
@@ -153,11 +153,11 @@ final class ChatController {
                         if let f = piece.finish { finish = f }
                         if let p = piece.promptTokens { promptTokens = p }
                         if let r = piece.replyTokens { tokens += r }
-                        if !piece.text.isEmpty || !piece.thinking.isEmpty { pieces += 1 }
+                        if !piece.text.isEmpty || !piece.thinking.isEmpty || !piece.toolCalls.isEmpty { pieces += 1; if started == nil { started = Date() } }
                         // Redraw about twelve times a second at most, however fast the words arrive.
                         if Date().timeIntervalSince(lastFlush) > 0.08 { reply.text = text; flush(); lastFlush = Date() }
                     }
-                    writing += Date().timeIntervalSince(started)
+                    if let started { writing += Date().timeIntervalSince(started) }
                     reply.text = text
                     if calls.isEmpty || Task.isCancelled || round == access.maxRounds { break }
 
@@ -166,7 +166,7 @@ final class ChatController {
                     var steps = reply.steps ?? []
                     let first = steps.count
                     for (i, call) in calls.enumerated() {
-                        steps.append(ToolStep(id: call.id, name: call.name, arguments: call.arguments, status: .waiting, round: round, lead: i == 0 ? text : ""))
+                        steps.append(ToolStep(id: call.id, name: call.name, arguments: call.arguments, status: .waiting, round: round, lead: i == 0 ? text.trimmingCharacters(in: .whitespacesAndNewlines) : ""))
                     }
                     reply.steps = steps
                     if !thinking.isEmpty { thinking += "\n\n" }
