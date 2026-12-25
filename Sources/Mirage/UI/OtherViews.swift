@@ -87,6 +87,7 @@ struct GalleryView: View {
                         .padding(.horizontal, 8).padding(.top, 2).padding(.bottom, 104)
                     }
                     .scrollIndicators(.never)
+                    .fadesUnderToolbar()
                 }
             }
         }
@@ -272,7 +273,7 @@ private struct ItemSheet: View {
 // MARK: - This Mac (hardware, settings, engines)
 
 enum MacSection: String, CaseIterable, Identifiable {
-    case memory = "Memory", storage = "Storage", engines = "Engines and acceleration", chat = "Chat", huggingFace = "Hugging Face", updates = "Updates"
+    case memory = "Memory", storage = "Storage", engines = "Engines and acceleration", chat = "Chat", api = "API", huggingFace = "Hugging Face", updates = "Updates"
     var id: String { rawValue }
     var symbol: String {
         switch self {
@@ -280,6 +281,7 @@ enum MacSection: String, CaseIterable, Identifiable {
         case .storage: return "folder"
         case .engines: return "bolt"
         case .chat: return "bubble.left.and.bubble.right"
+        case .api: return "antenna.radiowaves.left.and.right"
         case .huggingFace: return "globe"
         case .updates: return "arrow.up.circle"
         }
@@ -309,6 +311,7 @@ struct ThisMacView: View {
                         case .storage: StorageSection()
                         case .engines: EnginesSection()
                         case .chat: ChatSettingsSection()
+                        case .api: APISection()
                         case .huggingFace: AccountSection()
                         case .updates: UpdateSection()
                         }
@@ -319,7 +322,8 @@ struct ThisMacView: View {
                 .frame(maxWidth: .infinity)
             }
             .scrollIndicators(.never)
-            FloatingBar(maxWidth: 900) {
+            .fadesUnderToolbar()
+            FloatingBar(maxWidth: 980) {
                 FlowLayout(spacing: 4, lineSpacing: 6) {
                     ForEach(MacSection.allCases) { section in
                         let selected = app.macSection == section
@@ -775,6 +779,206 @@ private struct ChatSettingsSection: View {
             }
             .stageCard(padding: 18)
             .frame(maxWidth: 680)
+            VStack(alignment: .leading, spacing: 10) {
+                Text("Unload the model after it has been idle").font(.system(size: 13.5, weight: .semibold))
+                Text("A loaded model keeps its memory until then. It loads again when you send a message.")
+                    .font(.system(size: 12)).foregroundStyle(Stage.sec).fixedSize(horizontal: false, vertical: true)
+                StageSegments(items: [.init(value: 5.0, title: "5 minutes"), .init(value: 10.0, title: "10 minutes"), .init(value: 30.0, title: "30 minutes"),
+                                      .init(value: 60.0, title: "1 hour"), .init(value: 0.0, title: "Never")],
+                              selection: $settings.chatIdleMinutes, height: 32, fill: true)
+                    .accessibilityLabel("Unload after idle")
+            }
+            .stageCard(padding: 18)
+            .frame(maxWidth: 680)
+        }
+    }
+}
+
+// MARK: API for other devices
+
+/// The local server that lets other devices on the network use the chat models.
+private struct APISection: View {
+    @State private var server = APIServer.shared
+    @State private var settings = AppSettings.shared
+    @State private var addresses: [String] = []
+    @State private var showKey = false
+    @State private var confirmNewKey = false
+    @State private var copied: String?
+    @State private var portText = ""
+    @State private var portProblem: String?
+
+    var body: some View {
+        @Bindable var settings = settings
+        VStack(spacing: 22) {
+            SectionHero(title: "Use from other devices",
+                        subtitle: "Works with apps that accept an OpenAI-compatible address. The model name can be “default”. Only devices on the same network can connect.")
+            VStack(alignment: .leading, spacing: 14) {
+                HStack(spacing: 12) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("Let other devices use Mirage's chat models").font(.system(size: 13.5, weight: .semibold))
+                        HStack(spacing: 6) {
+                            Circle().fill(stateColor).frame(width: 7, height: 7)
+                            Text(stateText).font(.system(size: 12)).foregroundStyle(isFailed ? Stage.red : Stage.sec)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        .accessibilityElement(children: .combine)
+                    }
+                    Spacer(minLength: 8)
+                    StageSwitch(isOn: Binding(get: { settings.apiEnabled }, set: { server.setEnabled($0) }), label: "Let other devices use Mirage's chat models")
+                }
+                rule
+                VStack(alignment: .leading, spacing: 7) {
+                    Text("Address").font(.system(size: 12, weight: .semibold)).foregroundStyle(Stage.sec)
+                    if addresses.isEmpty {
+                        Text("This Mac has no network address right now.").font(.system(size: 12.5)).foregroundStyle(Stage.sec)
+                    }
+                    ForEach(addresses, id: \.self) { address in
+                        HStack(spacing: 8) {
+                            Text(verbatim: address).font(.system(size: 13, design: .monospaced)).textSelection(.enabled).lineLimit(1).truncationMode(.middle)
+                            Spacer(minLength: 6)
+                            copyButton(address, name: "address")
+                        }
+                    }
+                }
+                rule
+                VStack(alignment: .leading, spacing: 7) {
+                    Text("Key").font(.system(size: 12, weight: .semibold)).foregroundStyle(Stage.sec)
+                    HStack(spacing: 8) {
+                        Text(verbatim: showKey ? server.key : String(repeating: "•", count: 28))
+                            .font(.system(size: 13, design: .monospaced)).lineLimit(1).truncationMode(.middle)
+                            .textSelection(.enabled)
+                            .accessibilityLabel(showKey ? "Key: \(server.key)" : "Key, hidden")
+                        Spacer(minLength: 6)
+                        Button(showKey ? "Hide" : "Show") { showKey.toggle() }.buttonStyle(.softSmall)
+                        copyButton(server.key, name: "key")
+                        Button("New Key") { confirmNewKey = true }.buttonStyle(.softSmall).disabled(confirmNewKey)
+                    }
+                    if confirmNewKey {
+                        HStack(spacing: 8) {
+                            Label("Devices using the old key will stop working until you give them the new one.", systemImage: "exclamationmark.triangle.fill")
+                                .font(.system(size: 12)).foregroundStyle(Stage.amber).fixedSize(horizontal: false, vertical: true)
+                            Spacer(minLength: 6)
+                            Button("Cancel") { confirmNewKey = false }.buttonStyle(.softSmall)
+                            Button("Make a New Key") { server.newKey(); confirmNewKey = false; showKey = false }
+                                .buttonStyle(SoftButtonStyle(small: true, selected: true))
+                        }
+                    }
+                }
+                rule
+                HStack(spacing: 10) {
+                    Text("Port").font(.system(size: 13.5, weight: .semibold))
+                    TextField("", text: $portText, prompt: Text("8765").foregroundStyle(Stage.dim))
+                        .textFieldStyle(.plain).font(.system(size: 13, design: .monospaced))
+                        .padding(.horizontal, 10).frame(width: 96, height: 30).stageWell(9)
+                        .onSubmit { applyPort() }
+                        .accessibilityLabel("Port, from 1024 to 65535")
+                    Button("Apply") { applyPort() }.buttonStyle(.softSmall).disabled(Int(portText) == settings.apiPort)
+                    if let portProblem {
+                        Text(portProblem).font(.system(size: 12)).foregroundStyle(Stage.amber)
+                    }
+                    Spacer(minLength: 0)
+                }
+                rule
+                SwitchRow(title: "Keep this Mac awake while the API is on",
+                          subtitle: "Stops idle sleep so other devices can always reach it. The display may still sleep.",
+                          isOn: Binding(get: { settings.apiKeepAwake }, set: { settings.apiKeepAwake = $0; server.updateActivity() }))
+                    .font(.system(size: 13.5, weight: .semibold))
+            }
+            .stageCard(padding: 18)
+            .frame(maxWidth: 760)
+
+            VStack(alignment: .leading, spacing: 6) {
+                note("lock.open", "Traffic is not encrypted, so use it only on networks you trust.")
+                note("shield.lefthalf.filled", "macOS may ask once whether to allow incoming connections.")
+                note("wrench.and.screwdriver", "Tools switched on for your own chats are not available to other devices.")
+            }
+            .frame(maxWidth: 760, alignment: .leading)
+
+            VStack(alignment: .leading, spacing: 8) {
+                Text("Recent requests").font(.system(size: 17, weight: .bold))
+                if server.log.isEmpty {
+                    Text("Nothing yet.").font(.system(size: 12.5)).foregroundStyle(Stage.sec)
+                } else {
+                    VStack(spacing: 0) {
+                        ForEach(server.log.prefix(12)) { entry in
+                            HStack(spacing: 10) {
+                                Text(entry.date.formatted(date: .omitted, time: .standard)).frame(width: 82, alignment: .leading).foregroundStyle(Stage.sec)
+                                Text(verbatim: entry.client).frame(width: 150, alignment: .leading).lineLimit(1).truncationMode(.middle)
+                                Text(verbatim: entry.what).lineLimit(1).truncationMode(.middle).frame(maxWidth: .infinity, alignment: .leading)
+                                Text(Self.words(entry.status)).foregroundStyle(entry.status < 300 ? Stage.green : Stage.amber).fontWeight(.semibold)
+                                Text(Format.duration(entry.seconds)).frame(width: 52, alignment: .trailing).foregroundStyle(Stage.sec)
+                            }
+                            .font(.system(size: 12)).monospacedDigit()
+                            .padding(.vertical, 6)
+                            .overlay(alignment: .top) { Rectangle().fill(Stage.line).frame(height: 1) }
+                            .accessibilityElement(children: .combine)
+                        }
+                    }
+                }
+            }
+            .stageCard(padding: 18)
+            .frame(maxWidth: 760)
+        }
+        .onAppear { addresses = server.baseURLs; portText = String(settings.apiPort) }
+        .onChange(of: server.state) { addresses = server.baseURLs }
+    }
+
+    private var rule: some View { Rectangle().fill(Stage.line).frame(height: 1) }
+
+    private func note(_ symbol: String, _ text: String) -> some View {
+        Label(text, systemImage: symbol).font(.system(size: 12.5)).foregroundStyle(Stage.sec).fixedSize(horizontal: false, vertical: true)
+    }
+
+    private func copyButton(_ value: String, name: String) -> some View {
+        Button(copied == name + value ? "Copied" : "Copy", systemImage: copied == name + value ? "checkmark" : "doc.on.doc") {
+            ItemFacts.copy(value)
+            copied = name + value
+        }
+        .buttonStyle(.softSmall)
+        .accessibilityLabel("Copy the \(name)")
+    }
+
+    private func applyPort() {
+        guard let port = Int(portText.trimmingCharacters(in: .whitespaces)), (1024...65535).contains(port) else {
+            portProblem = "Use a number from 1024 to 65535."
+            return
+        }
+        portProblem = nil
+        guard port != settings.apiPort else { return }
+        settings.apiPort = port
+        if settings.apiEnabled { server.stop(); server.start() }
+        addresses = server.baseURLs
+    }
+
+    private var isFailed: Bool { if case .failed = server.state { return true }; return false }
+    private var stateColor: Color {
+        switch server.state {
+        case .off: return Color.white.opacity(0.5)
+        case .starting: return Stage.amber
+        case .on: return Stage.green
+        case .failed: return Stage.red
+        }
+    }
+    private var stateText: String {
+        switch server.state {
+        case .off: return "Off"
+        case .starting: return "Starting…"
+        case .on: return "On, listening on port \(String(settings.apiPort))"
+        case .failed(let message): return "Could not start: \(message)"
+        }
+    }
+
+    /// The outcome of a request in words.
+    static func words(_ status: Int) -> String {
+        switch status {
+        case 200..<300: return "Answered"
+        case 400: return "Bad request"
+        case 401: return "Wrong key"
+        case 403: return "Refused"
+        case 404: return "Unknown address"
+        case 499: return "Caller left"
+        case 503: return "Not ready"
+        default: return status >= 500 ? "Failed (\(status))" : "Rejected (\(status))"
         }
     }
 }

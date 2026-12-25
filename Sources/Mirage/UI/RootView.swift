@@ -155,6 +155,7 @@ struct SectionTabs: View {
     @Environment(AppState.self) private var app
     @State private var queue = JobQueue.shared
     @State private var downloads = DownloadManager.shared
+    @State private var chat = ChatController.shared
 
     var body: some View {
         HStack(spacing: 2) {
@@ -169,6 +170,13 @@ struct SectionTabs: View {
                                 .foregroundStyle(selected ? Stage.white : Stage.ink)
                                 .background(selected ? Stage.ink : Stage.white, in: Capsule())
                         }
+                        if section == .chat, !selected, chat.request != nil {
+                            // A tool is waiting for an answer in Chat.
+                            Image(systemName: "exclamationmark").font(.system(size: 10, weight: .heavy))
+                                .foregroundStyle(Stage.ink).frame(width: 16, height: 16)
+                                .background(Stage.amber, in: Circle())
+                                .accessibilityLabel("A tool is waiting for your answer")
+                        }
                     }
                     .font(.system(size: 13, weight: selected ? .bold : .medium))
                     .foregroundStyle(selected ? Stage.ink : Stage.sec)
@@ -178,7 +186,7 @@ struct SectionTabs: View {
                     .contentShape(Capsule())
                 }
                 .buttonStyle(.plain)
-                .help(section.title)
+                .help(section == .chat && chat.request != nil ? "Chat: a tool is waiting for your answer" : section.title)
                 .accessibilityAddTraits(selected ? .isSelected : [])
             }
         }
@@ -200,12 +208,28 @@ struct ToolbarCluster: View {
     @Environment(AppState.self) private var app
     @State private var queue = JobQueue.shared
     @State private var downloads = DownloadManager.shared
+    @State private var server = APIServer.shared
 
     var body: some View {
         @Bindable var app = app
         HStack(spacing: 2) {
             if let job = queue.current, app.section != .create {
                 JobChip(job: job)
+                divider
+            }
+            if server.state == .on {
+                Button { app.macSection = .api; app.section = .engines } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "antenna.radiowaves.left.and.right").font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(Stage.green)
+                        Text("API on").font(.system(size: 12.5, weight: .semibold))
+                    }
+                    .padding(.horizontal, 10).frame(height: 28)
+                    .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .help("Other devices on this network can use Mirage's models. Click for the settings.")
+                .accessibilityLabel("The API for other devices is on. Open its settings.")
                 divider
             }
             Button { app.upscaleHubItem = nil; app.showUpscaleHub.toggle() } label: {

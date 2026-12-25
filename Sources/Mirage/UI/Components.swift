@@ -67,6 +67,16 @@ extension View {
             .overlay(shape.strokeBorder(Color.white.opacity(0.10), lineWidth: 1).allowsHitTesting(false))
     }
 
+    /// Keeps scrolling content from showing behind the toolbar: it fades out just under it.
+    func fadesUnderToolbar() -> some View {
+        self.mask {
+            VStack(spacing: 0) {
+                LinearGradient(colors: [.clear, .black], startPoint: .top, endPoint: .bottom).frame(height: 14)
+                Color.black
+            }
+        }
+    }
+
     func hoverLift(_ scale: CGFloat = 1.025) -> some View { modifier(HoverLift(scale: scale)) }
     func appearStagger(_ index: Int) -> some View { modifier(AppearStagger(index: index)) }
     /// The brand gradient as a foreground, for the few hero touches.
@@ -1003,5 +1013,42 @@ struct EmptyState<Actions: View>: View {
 extension EmptyState where Actions == EmptyView {
     init(symbol: String, title: String, message: String) {
         self.init(symbol: symbol, title: title, message: message) { EmptyView() }
+    }
+}
+
+/// Text shown exactly as it is, in a scrolling monospaced box. Control and invisible characters
+/// are drawn as visible marks so nothing can hide in what the user is asked to read.
+struct MonoBlock: View {
+    let text: String
+    var maxHeight: CGFloat = 160
+
+    /// Tabs and line breaks stay; every other control, format or bidirectional character becomes a visible code.
+    static func plain(_ text: String) -> String {
+        var out = ""
+        for scalar in text.unicodeScalars {
+            if scalar == "\n" || scalar == "\t" { out.unicodeScalars.append(scalar); continue }
+            switch scalar.properties.generalCategory {
+            case .control, .format, .lineSeparator, .paragraphSeparator, .privateUse, .unassigned, .surrogate:
+                out += "⟨U+" + String(scalar.value, radix: 16, uppercase: true) + "⟩"
+            default:
+                out.unicodeScalars.append(scalar)
+            }
+        }
+        return out
+    }
+
+    var body: some View {
+        ScrollView {
+            Text(verbatim: Self.plain(text))
+                .font(.system(size: 11.5, design: .monospaced))
+                .foregroundStyle(Color.white.opacity(0.92))
+                .textSelection(.enabled)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(9)
+        }
+        .frame(maxHeight: maxHeight)
+        .fixedSize(horizontal: false, vertical: true)
+        .background(.black.opacity(0.38), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Color.white.opacity(0.10), lineWidth: 1).allowsHitTesting(false))
     }
 }

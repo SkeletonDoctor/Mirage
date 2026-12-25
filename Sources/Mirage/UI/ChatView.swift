@@ -53,6 +53,13 @@ struct ChatView: View {
                         .frame(maxWidth: 700, alignment: .leading)
                         .padding(.horizontal, 24).padding(.top, 6)
                 }
+                if let request = controller.request {
+                    if request.conversation == store.currentID {
+                        ApprovalCard(request: request)
+                    } else {
+                        OtherChatRequestNotice(request: request)
+                    }
+                }
                 ChatBar(openModels: openChatModels)
             }
         }
@@ -72,7 +79,7 @@ private struct ChatBar: View {
         @Bindable var settings = settings
         @Bindable var controller = controller
         let selected = controller.selectedModel()
-        FloatingBar(maxWidth: 940) {
+        FloatingBar(maxWidth: 1060) {
             VStack(alignment: .leading, spacing: 9) {
                 HStack(alignment: .bottom, spacing: 8) {
                     TextField("", text: $controller.draft, prompt: Text("Message").foregroundStyle(Stage.dim), axis: .vertical)
@@ -115,6 +122,7 @@ private struct ChatBar: View {
                         LabeledSlider(title: "Creativity", value: $settings.chatTemperature, range: 0...1.5, step: 0.05,
                                       display: String(format: "%.2f", settings.chatTemperature))
                     }
+                    ToolsChip(model: selected)
                     PopoverChip(symbol: "slider.horizontal.3", title: "Settings", help: "Reply length, context, sampling and instructions", width: 360) {
                         ChatSettingsControls()
                     }
@@ -351,6 +359,293 @@ private struct ChatModelPopover: View {
     }
 }
 
+// MARK: - Tools
+
+/// The Tools chip: which tool groups the model may use, the folders it may touch, and how many rounds.
+private struct ToolsChip: View {
+    let model: InstalledModel?
+    @State private var settings = AppSettings.shared
+
+    var body: some View {
+        let supported = model?.supportsTools ?? true
+        let on = ToolGroup.allCases.filter { settings.chatToolGroups.contains($0.rawValue) }.count
+        PopoverChip(symbol: "wrench.and.screwdriver", title: "Tools", value: !supported ? "Not for this model" : on == 0 ? "Off" : "\(on)",
+                    help: supported ? "What the model may do besides writing: look things up, read or write files, run commands"
+                                    : "The selected model cannot use tools", width: 420) {
+            ToolsPopover(supported: supported, modelTitle: model?.title ?? "")
+        }
+        .opacity(supported ? 1 : 0.6)
+    }
+}
+
+private struct ToolsPopover: View {
+    let supported: Bool
+    let modelTitle: String
+    @State private var settings = AppSettings.shared
+
+    private func binding(_ group: ToolGroup) -> Binding<Bool> {
+        Binding(get: { settings.chatToolGroups.contains(group.rawValue) },
+                set: { on in
+                    var list = settings.chatToolGroups.filter { $0 != group.rawValue }
+                    if on { list.append(group.rawValue) }
+                    settings.chatToolGroups = list
+                })
+    }
+
+    var body: some View {
+        @Bindable var settings = settings
+        let needsFolders = ToolGroup.allCases.contains { $0.needsFolders && settings.chatToolGroups.contains($0.rawValue) }
+        ScrollView {
+            VStack(alignment: .leading, spacing: 11) {
+                Text("Tools").font(.system(size: 13, weight: .bold))
+                if !supported {
+                    Label("\(modelTitle) cannot use tools, so these switches have no effect while it is selected. Pick a model whose card says it supports tool or function calling.",
+                          systemImage: "exclamationmark.triangle.fill")
+                        .font(.system(size: 12)).foregroundStyle(Stage.amber).fixedSize(horizontal: false, vertical: true)
+                }
+                ForEach(ToolGroup.allCases) { group in
+                    HStack(alignment: .top, spacing: 10) {
+                        Image(systemName: group.symbol).font(.system(size: 14)).foregroundStyle(Stage.sec).frame(width: 20).padding(.top, 2)
+                        SwitchRow(title: group.title, subtitle: group.detail, isOn: binding(group)).font(.system(size: 13, weight: .semibold))
+                    }
+                }
+                if needsFolders {
+                    Rectangle().fill(Stage.line).frame(height: 1)
+                    HStack {
+                        Text("Shared folders").font(.system(size: 13, weight: .semibold))
+                        Spacer()
+                        Button("Add Folder…", systemImage: "plus") { addFolders() }.buttonStyle(.softSmall)
+                    }
+                    if settings.chatToolFolders.isEmpty {
+                        Label("No folder is shared, so the file tools do nothing until you add one.", systemImage: "exclamationmark.triangle.fill")
+                            .font(.system(size: 12)).foregroundStyle(Stage.amber).fixedSize(horizontal: false, vertical: true)
+                    }
+                    ForEach(settings.chatToolFolders, id: \.self) { path in
+                        HStack(spacing: 8) {
+                            Image(systemName: "folder").foregroundStyle(Stage.sec)
+                            Text(verbatim: (path as NSString).abbreviatingWithTildeInPath).font(.system(size: 12, design: .monospaced))
+                                .lineLimit(1).truncationMode(.middle).help(path)
+                            Spacer(minLength: 6)
+                            Button("Remove", systemImage: "xmark") { settings.chatToolFolders.removeAll { $0 == path } }
+                                .buttonStyle(IconButtonStyle(size: 22, bare: true)).help("Stop sharing this folder")
+                                .accessibilityLabel("Stop sharing \((path as NSString).lastPathComponent)")
+                        }
+                    }
+                }
+                Rectangle().fill(Stage.line).frame(height: 1)
+                LabeledSlider(title: "Most tool rounds per reply", value: $settings.chatToolRounds, range: 1...20, step: 1,
+                              display: "\(Int(settings.chatToolRounds))")
+                    .help("How many times in one reply the model may use tools and read the results before it must answer.")
+            }
+            .padding(.trailing, 2)
+        }
+        .frame(maxHeight: 520)
+    }
+
+    private func addFolders() {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.allowsMultipleSelection = true
+        panel.prompt = "Share"
+        guard panel.runModal() == .OK else { return }
+        var list = settings.chatToolFolders
+        for url in panel.urls where !list.contains(url.path) { list.append(url.path) }
+        settings.chatToolFolders = list
+    }
+}
+
+/// What the tools did during one reply, one line each. Open a line for its arguments and result.
+private struct StepList: View {
+    let steps: [ToolStep]
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            ForEach(Array(steps.enumerated()), id: \.element.id) { index, step in
+                let startsRound = index == 0 || steps[index - 1].round != step.round
+                if startsRound, !step.lead.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    Text(step.lead).font(.system(size: 13)).foregroundStyle(Stage.sec).textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true).padding(.top, index == 0 ? 0 : 6).padding(.bottom, 2)
+                }
+                StepRow(step: step)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+private struct StepRow: View {
+    let step: ToolStep
+    @State private var open = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Button { open.toggle() } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: "chevron.right").font(.system(size: 8.5, weight: .bold)).foregroundStyle(Stage.sec)
+                        .rotationEffect(.degrees(open ? 90 : 0))
+                    Image(systemName: step.tool.map { ToolGroup.containing($0).symbol } ?? "questionmark.circle")
+                        .font(.system(size: 12)).foregroundStyle(Stage.sec).frame(width: 18)
+                    Text(verbatim: MonoBlock.plain(step.summary).replacingOccurrences(of: "\n", with: " "))
+                        .font(.system(size: 13)).lineLimit(1).truncationMode(.tail)
+                    Spacer(minLength: 8)
+                    status
+                }
+                .padding(.horizontal, 9).frame(height: 30)
+                .background(Stage.well, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("\(step.summary). \(statusWord).")
+            .accessibilityValue(open ? "Expanded" : "Collapsed")
+            if open {
+                VStack(alignment: .leading, spacing: 5) {
+                    Text("Asked for").font(.system(size: 11.5, weight: .semibold)).foregroundStyle(Stage.sec)
+                    MonoBlock(text: step.arguments, maxHeight: 120)
+                    if !step.result.isEmpty {
+                        Text("Came back").font(.system(size: 11.5, weight: .semibold)).foregroundStyle(Stage.sec)
+                        MonoBlock(text: step.result, maxHeight: 180)
+                    }
+                }
+                .padding(.leading, 26)
+            }
+        }
+    }
+
+    private var statusWord: String {
+        switch step.status {
+        case .waiting: return "Waiting for you"
+        case .running: return "Running"
+        case .done: return "Done"
+        case .denied: return "Not allowed"
+        case .failed: return "Failed"
+        }
+    }
+
+    @ViewBuilder private var status: some View {
+        HStack(spacing: 5) {
+            switch step.status {
+            case .waiting: Image(systemName: "hand.raised.fill")
+            case .running: ProgressView().controlSize(.mini)
+            case .done: Image(systemName: "checkmark")
+            case .denied: Image(systemName: "nosign")
+            case .failed: Image(systemName: "exclamationmark.triangle.fill")
+            }
+            Text(statusWord)
+        }
+        .font(.system(size: 11.5, weight: .semibold))
+        .foregroundStyle(step.status == .done ? Stage.green : step.status == .failed ? Stage.red
+                         : step.status == .waiting || step.status == .denied ? Stage.amber : Stage.sec)
+        .fixedSize()
+    }
+}
+
+/// Asks before a tool does something that matters, showing all of it.
+private struct ApprovalCard: View {
+    let request: ToolRequest
+    @State private var controller = ChatController.shared
+    @State private var store = ChatStore.shared
+
+    var body: some View {
+        let step = request.step
+        let args = step.args
+        let text: (String) -> String = { key in (args[key] as? String) ?? "" }
+        let shown: Set<String> = {
+            switch step.tool {
+            case .runCommand: return ["command"]
+            case .writeFile: return ["path", "content"]
+            case .webSearch: return ["query"]
+            case .webRead: return ["url"]
+            default: return []
+            }
+        }()
+        let extra = !Set(args.keys).subtracting(shown).isEmpty || shown.isEmpty || shown.contains { !(args[$0] is String) }
+        let filesSeen = store.current?.messages.contains { $0.steps?.contains { $0.tool == .readFile || $0.tool == .runCommand } == true } ?? false
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Image(systemName: "hand.raised.fill").foregroundStyle(Stage.amber)
+                Text(title(step.tool)).font(.system(size: 14, weight: .bold))
+            }
+            switch step.tool {
+            case .runCommand:
+                Text("It runs with your own access to this Mac. Read all of it before allowing.").font(.system(size: 12)).foregroundStyle(Stage.sec)
+                MonoBlock(text: text("command"), maxHeight: 170)
+            case .writeFile:
+                field("File")
+                MonoBlock(text: text("path"), maxHeight: 60)
+                field("Content · \(text("content").count) characters. An existing file at this path is replaced.")
+                MonoBlock(text: text("content"), maxHeight: 150)
+            case .webSearch:
+                field("These words are sent to DuckDuckGo")
+                MonoBlock(text: text("query"), maxHeight: 90)
+            case .webRead:
+                field("This address is opened")
+                MonoBlock(text: text("url"), maxHeight: 90)
+            default:
+                EmptyView()
+            }
+            if extra {
+                field("Everything the model sent")
+                MonoBlock(text: step.arguments, maxHeight: 110)
+            }
+            if step.tool == .webSearch || step.tool == .webRead, filesSeen {
+                Label("This chat has read your files, so what is sent could include their content.", systemImage: "exclamationmark.triangle.fill")
+                    .font(.system(size: 12)).foregroundStyle(Stage.amber).fixedSize(horizontal: false, vertical: true)
+            }
+            HStack(spacing: 8) {
+                Spacer()
+                Button("Don't Allow") { controller.reply(allow: false) }
+                    .buttonStyle(.soft).keyboardShortcut(.cancelAction)
+                if request.canAllowForChat {
+                    Button("Allow for This Chat") { controller.reply(allow: true, forChat: true) }.buttonStyle(.soft)
+                        .help("Do not ask again for this tool in this conversation")
+                }
+                // No default-action shortcut: Return must never allow.
+                Button("Allow Once") { controller.reply(allow: true) }.buttonStyle(SoftButtonStyle(selected: true))
+            }
+        }
+        .padding(16)
+        .frame(maxWidth: 1028, alignment: .leading)
+        .stageGlass(22)
+        .overlay(RoundedRectangle(cornerRadius: 22, style: .continuous).strokeBorder(Stage.amber.opacity(0.55), lineWidth: 1).allowsHitTesting(false))
+        .padding(.horizontal, 20).padding(.top, 8)
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("A tool is asking for permission")
+    }
+
+    private func field(_ text: String) -> some View {
+        Text(text).font(.system(size: 12, weight: .semibold)).foregroundStyle(Stage.sec).fixedSize(horizontal: false, vertical: true)
+    }
+
+    private func title(_ tool: ChatTool?) -> String {
+        switch tool {
+        case .runCommand: return "The model wants to run this command"
+        case .writeFile: return "The model wants to write this file"
+        case .webSearch: return "The model wants to search the web"
+        case .webRead: return "The model wants to open a web page"
+        default: return "The model wants to use “\(request.step.name)”"
+        }
+    }
+}
+
+/// A request is waiting in a different conversation from the one on screen.
+private struct OtherChatRequestNotice: View {
+    let request: ToolRequest
+    @State private var store = ChatStore.shared
+
+    var body: some View {
+        let title = store.conversations.first { $0.id == request.conversation }?.title ?? "another chat"
+        HStack(spacing: 10) {
+            Image(systemName: "hand.raised.fill").foregroundStyle(Stage.amber)
+            Text("A tool is waiting for your answer in “\(title)”.").font(.system(size: 12.5, weight: .medium)).lineLimit(1)
+            Button("Open That Chat") { store.currentID = request.conversation }.buttonStyle(SoftButtonStyle(small: true, selected: true))
+        }
+        .padding(.leading, 14).padding(.trailing, 8).frame(height: 40)
+        .stageGlass(20)
+        .padding(.top, 8)
+    }
+}
+
 // MARK: - Messages
 
 struct MessageList: View {
@@ -379,6 +674,7 @@ struct MessageList: View {
                 }
                 .scrollIndicators(.never)
                 .defaultScrollAnchor(.bottom)
+                .fadesUnderToolbar()
                 .onChange(of: conversation.messages.last?.text.count) { proxy.scrollTo("bottom", anchor: .bottom) }
                 .onChange(of: conversation.messages.count) { proxy.scrollTo("bottom", anchor: .bottom) }
                 .onChange(of: conversation.id) { proxy.scrollTo("bottom", anchor: .bottom) }
@@ -418,12 +714,13 @@ struct MessageRow: View {
                             .frame(maxWidth: .infinity, alignment: .leading)
                     }
                 }
+                if let steps = message.steps, !steps.isEmpty { StepList(steps: steps) }
                 if !message.text.isEmpty {
                     MarkdownText(text: message.text)
                 } else if !streaming, message.hitLimit == true {
                     Text("The model used the whole reply length on its reasoning and never got to an answer.")
                         .font(.system(size: 13)).foregroundStyle(Stage.sec)
-                } else if streaming, (message.thinking ?? "").isEmpty {
+                } else if streaming, (message.thinking ?? "").isEmpty, (message.steps ?? []).isEmpty {
                     Label("Thinking…", systemImage: "brain").font(.system(size: 13, weight: .semibold)).foregroundStyle(Stage.sec)
                 }
                 if !streaming, message.hitLimit == true {
