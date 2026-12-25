@@ -152,7 +152,7 @@ final class MemoryMonitor {
                 // Under pressure, give back what the app can: its decoded images and thumbnails.
                 if self.pressure != .normal { ThumbnailCache.shared.purge(); ImageLoader.shared.purge() }
                 // An idle chat model is the biggest thing the app can give back.
-                if self.pressure == .critical, !ChatEngine.shared.isReplying {
+                if self.pressure == .critical, !ChatEngine.shared.isInUse {
                     ChatEngine.shared.unload(reason: "Unloaded because memory ran critically low. It reloads when you send a message.")
                 }
             }

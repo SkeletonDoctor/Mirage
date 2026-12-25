@@ -22,6 +22,17 @@ struct InstalledModel: Identifiable, Hashable {
         return nil
     }
 
+    /// Whether the model's own chat template knows how to offer tools.
+    @MainActor var supportsTools: Bool {
+        if let known = Self.toolSupport[snapshot.path] { return known }
+        let found = ["chat_template.jinja", "tokenizer_config.json", "chat_template.json"].contains { file in
+            (try? String(contentsOf: snapshot.appendingPathComponent(file), encoding: .utf8))?.contains("tools") == true
+        }
+        Self.toolSupport[snapshot.path] = found
+        return found
+    }
+    @MainActor private static var toolSupport: [String: Bool] = [:]
+
     static func == (a: InstalledModel, b: InstalledModel) -> Bool { a.repo == b.repo && a.sizeBytes == b.sizeBytes }
     func hash(into h: inout Hasher) { h.combine(repo) }
 }

@@ -45,6 +45,51 @@ enum SelfTest {
             print("memory while loaded: \(Format.gb(ChatEngine.shared.memoryGB))")
             ChatEngine.shared.unload(reason: nil)
             return reply.isEmpty ? 1 : 0
+        case "tool":
+            // tool <name> <json arguments> [shared folder ...]: runs one tool directly.
+            guard args.count > 2 else { print("tool <name> <json> [folder ...]"); return 2 }
+            let access = ToolAccess(enabled: Set(ChatTool.allCases), folders: args.dropFirst(3).map { URL(fileURLWithPath: $0, isDirectory: true) })
+            do { print(try await ToolRunner.run(ToolStep(id: "test", name: args[1], arguments: args[2]), access: access)); return 0 }
+            catch { print("refused: \(error.localizedDescription)"); return 1 }
+        case "toolchat":
+            // toolchat <repo> <message> <groups> [folder]: a whole reply with tools. Requests are allowed only with --allow.
+            guard args.count > 3 else { print("toolchat <repo> <message> <group,group> [folder] [--allow]"); return 2 }
+            await EngineManager.shared.refresh()
+            await ModelStore.shared.refresh()
+            guard ModelStore.shared.model(args[1]) != nil else { print("not installed"); return 1 }
+            let settings = AppSettings.shared
+            settings.lastChatRepo = args[1]
+            settings.chatToolGroups = args[3].split(separator: ",").map(String.init)
+            settings.chatToolFolders = args.count > 4 && !args[4].hasPrefix("--") ? [args[4]] : []
+            settings.chatThinking = !args.contains("--no-think")
+            let chat = ChatStore.shared.newConversation()
+            let controller = ChatController.shared
+            controller.draft = args[2]
+            controller.send()
+            while controller.isBusy {
+                try? await Task.sleep(nanoseconds: 200_000_000)
+                if let request = controller.request { print("asked: \(request.step.name) \(request.step.arguments)"); controller.reply(allow: args.contains("--allow")) }
+            }
+            for m in ChatStore.shared.conversations.first(where: { $0.id == chat.id })?.messages ?? [] {
+                for s in m.steps ?? [] { print("step [\(s.status.rawValue)] \(s.summary) -> \(s.result.prefix(200))") }
+                print("\(m.role): \(m.text)")
+            }
+            if let problem = controller.problem { print("problem: \(problem)") }
+            ChatEngine.shared.unload(reason: nil)
+            return controller.problem == nil ? 0 : 1
+        case "serve":
+            // serve <repo> [seconds]: runs the API server for a while, printing its address (never the key).
+            await EngineManager.shared.refresh()
+            await ModelStore.shared.refresh()
+            if args.count > 1 { AppSettings.shared.lastChatRepo = args[1] }
+            APIServer.shared.start()
+            try? await Task.sleep(nanoseconds: 1_000_000_000)
+            print("state: \(APIServer.shared.state) at \(APIServer.shared.baseURLs)")
+            fflush(stdout)
+            try? await Task.sleep(nanoseconds: UInt64(args.count > 2 ? Int(args[2]) ?? 60 : 60) * 1_000_000_000)
+            for entry in APIServer.shared.log { print("\(entry.client) \(entry.what) \(entry.status) \(String(format: "%.1f", entry.seconds)) s") }
+            APIServer.shared.stop(); ChatEngine.shared.unload(reason: nil)
+            return 0
         case "refusals":
             guard let found = try? await HFClient.searchUnlockedChat(query: args.dropFirst().joined(separator: " "), sort: .downloads) else { print("search failed"); return 1 }
             var withFigure = 0

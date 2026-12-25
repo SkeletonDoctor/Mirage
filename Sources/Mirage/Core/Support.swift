@@ -97,6 +97,20 @@ final class AppSettings {
     var chatSeed: String { didSet { d.set(chatSeed, forKey: "chatSeed") } }
     var autoCheckUpdates: Bool { didSet { d.set(autoCheckUpdates, forKey: "autoCheckUpdates") } }
 
+    /// Tool groups the user has switched on for chats (raw values of `ToolGroup`). None by default.
+    var chatToolGroups: [String] { didSet { d.set(chatToolGroups, forKey: "chatToolGroups") } }
+    /// Folders the file tools may use.
+    var chatToolFolders: [String] { didSet { d.set(chatToolFolders, forKey: "chatToolFolders") } }
+    /// How many times in one reply the model may call tools before it has to answer.
+    var chatToolRounds: Double { didSet { d.set(chatToolRounds, forKey: "chatToolRounds") } }
+    /// Minutes without use before the chat model is unloaded. 0 keeps it loaded.
+    var chatIdleMinutes: Double { didSet { d.set(chatIdleMinutes, forKey: "chatIdleMinutes") } }
+    /// Whether other devices may use the chat models over the local network.
+    var apiEnabled: Bool { didSet { d.set(apiEnabled, forKey: "apiEnabled") } }
+    var apiPort: Int { didSet { d.set(apiPort, forKey: "apiPort") } }
+    /// Stops this Mac from going to sleep by itself while the API server is on.
+    var apiKeepAwake: Bool { didSet { d.set(apiKeepAwake, forKey: "apiKeepAwake") } }
+
     func resetChatDefaults() {
         chatTemperature = 0.7; chatMaxTokens = 4096; chatContext = 16384
         chatTopP = 1; chatTopK = 0; chatRepetition = 1; chatThinking = true; chatSeed = ""
@@ -139,6 +153,13 @@ final class AppSettings {
         chatThinking = d.object(forKey: "chatThinking") as? Bool ?? true
         chatSeed = d.string(forKey: "chatSeed") ?? ""
         autoCheckUpdates = d.object(forKey: "autoCheckUpdates") as? Bool ?? true
+        chatToolGroups = d.stringArray(forKey: "chatToolGroups") ?? []
+        chatToolFolders = d.stringArray(forKey: "chatToolFolders") ?? []
+        chatToolRounds = d.object(forKey: "chatToolRounds") as? Double ?? 8
+        chatIdleMinutes = d.object(forKey: "chatIdleMinutes") as? Double ?? 10
+        apiEnabled = d.bool(forKey: "apiEnabled")
+        apiPort = d.object(forKey: "apiPort") as? Int ?? 8765
+        apiKeepAwake = d.bool(forKey: "apiKeepAwake")
         recentPrompts = d.stringArray(forKey: "recentPrompts") ?? []
         upscaleScale = d.object(forKey: "upscaleScale") as? Double ?? 2
         upscaleSoftness = d.double(forKey: "upscaleSoftness")

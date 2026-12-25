@@ -265,6 +265,7 @@ final class AppState {
         NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: .main) { _ in
             MainActor.assumeIsolated {
                 JobQueue.shared.cancelAll()
+                APIServer.shared.stop()
                 ChatEngine.shared.unload(reason: nil)        // do not leave a model server running
                 ChatStore.shared.saveNow()
             }
@@ -274,6 +275,7 @@ final class AppState {
         _ = await (engines, models)
         pickDefaultModel()
         DownloadManager.shared.restoreInterrupted()
+        APIServer.shared.startIfEnabled()
         await Updater.shared.checkAtLaunchIfDue()
     }
 

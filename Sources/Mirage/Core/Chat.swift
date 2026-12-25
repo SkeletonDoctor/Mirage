@@ -16,6 +16,11 @@ struct ChatMessage: Codable, Identifiable, Equatable {
     var contextTokens: Int?
     /// How many older messages were left out to stay within the context length.
     var droppedMessages: Int?
+    /// Tools the model used on the way to this reply.
+    var steps: [ToolStep]?
+
+    /// True when there is nothing to hand to the model.
+    var isBlank: Bool { text.isEmpty && (steps ?? []).isEmpty }
 }
 
 /// Sampling and length settings for one reply.
@@ -41,14 +46,47 @@ enum ChatContext {
     /// Rough token count: about three and a half characters per token for English text.
     static func estimateTokens(_ text: String) -> Int { Int((Double(text.utf8.count) / 3.5).rounded(.up)) + 4 }
 
+    /// Longest share of the context older tool results may fill, in characters.
+    static func stepBudget(_ options: ChatOptions) -> Int { Int(Double(options.contextTokens) * 3.5 / 2) }
+
+    /// A message in the form the engine expects. A reply that used tools becomes several entries:
+    /// each round of calls, their results, then the final text. When the results together would crowd
+    /// out the conversation, the older ones are cut short.
+    static func entries(_ message: ChatMessage, options: ChatOptions) -> [[String: Any]] {
+        var steps = message.steps ?? []
+        var left = stepBudget(options)
+        for i in steps.indices.reversed() {
+            if steps[i].result.count > max(600, left) { steps[i].result = ToolRunner.clip(steps[i].result, max(600, left)) }
+            left -= steps[i].result.count
+        }
+        var out: [[String: Any]] = []
+        for round in Set(steps.map(\.round)).sorted() {
+            let group = steps.filter { $0.round == round }
+            out.append(["role": "assistant", "content": group.first?.lead ?? "", "tool_calls": group.map { s -> [String: Any] in
+                // The engine rejects the whole request if arguments are not a JSON object.
+                let valid = (try? JSONSerialization.jsonObject(with: Data(s.arguments.utf8))) is [String: Any]
+                return ["id": s.id, "type": "function", "function": ["name": s.name, "arguments": valid ? s.arguments : "{}"]]
+            }])
+            for s in group { out.append(["role": "tool", "tool_call_id": s.id, "name": s.name, "content": s.result]) }
+        }
+        if !message.text.isEmpty { out.append(["role": message.role, "content": message.text]) }
+        return out
+    }
+
+    private static func cost(_ message: ChatMessage, options: ChatOptions) -> Int {
+        let steps = message.steps ?? []
+        let results = min(steps.reduce(0) { $0 + $1.result.utf8.count }, stepBudget(options) + 600 * steps.count)
+        return estimateTokens(message.text) + steps.reduce(0) { $0 + estimateTokens($1.arguments + $1.lead) + 12 } + Int(Double(results) / 3.5)
+    }
+
     /// Keeps the newest messages that fit in the context length after leaving room for the reply.
     /// The latest message is always kept. Returns the kept messages and how many were dropped.
     static func fit(_ messages: [ChatMessage], system: String, options: ChatOptions) -> (kept: [ChatMessage], dropped: Int) {
         let usable = max(512, options.contextTokens - min(options.maxTokens, options.contextTokens / 2) - estimateTokens(system))
         var kept: [ChatMessage] = []
         var used = 0
-        for message in messages.reversed() where !message.text.isEmpty {
-            let cost = estimateTokens(message.text)
+        for message in messages.reversed() where !message.isBlank {
+            let cost = cost(message, options: options)
             if !kept.isEmpty && used + cost > usable { break }
             kept.append(message)
             used += cost
@@ -56,7 +94,7 @@ enum ChatContext {
         kept.reverse()
         // A conversation should not open on an assistant turn once its question has been cut away.
         while kept.count > 1, kept.first?.role == "assistant" { kept.removeFirst() }
-        return (kept, messages.filter { !$0.text.isEmpty }.count - kept.count)
+        return (kept, messages.filter { !$0.isBlank }.count - kept.count)
     }
 }
 
@@ -149,11 +187,18 @@ final class ChatEngine {
     private(set) var isReplying = false
     private(set) var log = ""
 
+    /// Requests being answered for other devices through the API server.
+    private(set) var remoteRequests = 0
+    /// True while anything is waiting on the model, here or on another device.
+    var isInUse: Bool { isReplying || remoteRequests > 0 || ChatController.shared.isBusy }
+    /// The model that is loaded or on its way.
+    var activeRepo: String? { loadingRepo ?? loadedRepo }
+
     private var runner: ProcessRunner?
-    private var port = 0
+    private var loadingRepo: String?
+    private(set) var port = 0
     private var lastUsed = Date()
     private var housekeeping: Timer?
-    private let idleLimit: TimeInterval = 10 * 60
 
     private init() {}
 
@@ -170,6 +215,15 @@ final class ChatEngine {
     /// Starts the server for `model` (installing the engine first if needed) and waits until it answers.
     func load(_ model: InstalledModel) async -> Bool {
         if loadedRepo == model.repo, state == .ready { return true }
+        // Two callers can want the same model at once (a chat here and another device): share one load.
+        while case .loading = state, loadingRepo == model.repo {
+            try? await Task.sleep(nanoseconds: 300_000_000)
+            if state == .ready, loadedRepo == model.repo { return true }
+            if case .loading = state { continue }
+            return false
+        }
+        loadingRepo = model.repo
+        defer { if loadingRepo == model.repo { loadingRepo = nil } }
         unload(reason: nil)
         notice = nil
         log = ""
@@ -333,30 +387,35 @@ final class ChatEngine {
                 guard let self, let runner = self.runner, runner.isRunning else { return }
                 let gb = (Double(MemoryProbe.footprintWithChildren(pid: runner.pid)) / 1_073_741_824 * 10).rounded() / 10
                 if gb != self.memoryGB { self.memoryGB = gb }
-                if !self.isReplying, Date().timeIntervalSince(self.lastUsed) > self.idleLimit {
-                    self.unload(reason: "Unloaded after ten minutes idle to free memory. It reloads when you send a message.")
+                let minutes = AppSettings.shared.chatIdleMinutes
+                if !self.isInUse, minutes > 0, Date().timeIntervalSince(self.lastUsed) > minutes * 60 {
+                    self.unload(reason: "Unloaded after \(Int(minutes)) minutes idle to free memory. It reloads when you send a message.")
                 }
             }
         }
     }
 
-    struct Piece { var text = ""; var thinking = ""; var finish: String? = nil; var promptTokens: Int? = nil; var replyTokens: Int? = nil }
+    func beginRemoteRequest() { remoteRequests += 1; lastUsed = Date() }
+    func endRemoteRequest() { remoteRequests = max(0, remoteRequests - 1); lastUsed = Date() }
+
+    struct Piece { var text = ""; var thinking = ""; var toolCalls: [ToolCall] = []; var finish: String? = nil; var promptTokens: Int? = nil; var replyTokens: Int? = nil }
 
     /// Streams a reply. Each element is the new text since the previous one.
-    func reply(to messages: [ChatMessage], system: String, options: ChatOptions) -> AsyncThrowingStream<Piece, Error> {
+    func reply(to messages: [ChatMessage], system: String, options: ChatOptions, tools: [[String: Any]] = []) -> AsyncThrowingStream<Piece, Error> {
         let port = self.port
         isReplying = true
         lastUsed = Date()
-        var payload: [[String: String]] = []
+        var payload: [[String: Any]] = []
         let trimmedSystem = system.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmedSystem.isEmpty { payload.append(["role": "system", "content": trimmedSystem]) }
-        for m in messages where !m.text.isEmpty { payload.append(["role": m.role, "content": m.text]) }
+        for m in messages where !m.isBlank { payload += ChatContext.entries(m, options: options) }
         var body: [String: Any] = ["model": "default_model", "messages": payload, "stream": true,
                                    "stream_options": ["include_usage": true],
                                    "temperature": options.temperature, "max_tokens": options.maxTokens,
                                    "top_p": options.topP, "top_k": options.topK]
         if options.repetitionPenalty > 1.001 { body["repetition_penalty"] = options.repetitionPenalty }
         if let seed = options.seed { body["seed"] = seed }
+        if !tools.isEmpty { body["tools"] = tools }
         if !options.thinking { body["chat_template_kwargs"] = ["enable_thinking": false] }
 
         return AsyncThrowingStream { continuation in
@@ -388,7 +447,11 @@ final class ChatEngine {
                         let delta = (choice["delta"] as? [String: Any]) ?? [:]
                         if let content = delta["content"] as? String { piece.text = content }
                         if let reasoning = (delta["reasoning"] as? String) ?? (delta["reasoning_content"] as? String) { piece.thinking = reasoning }
-                        if !piece.text.isEmpty || !piece.thinking.isEmpty || piece.finish != nil { continuation.yield(piece) }
+                        for call in (delta["tool_calls"] as? [[String: Any]]) ?? [] {
+                            guard let function = call["function"] as? [String: Any], let name = function["name"] as? String else { continue }
+                            piece.toolCalls.append(ToolCall(id: (call["id"] as? String) ?? UUID().uuidString, name: name, arguments: (function["arguments"] as? String) ?? "{}"))
+                        }
+                        if !piece.text.isEmpty || !piece.thinking.isEmpty || !piece.toolCalls.isEmpty || piece.finish != nil { continuation.yield(piece) }
                     }
                     continuation.finish()
                 } catch {
