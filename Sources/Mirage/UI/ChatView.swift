@@ -111,14 +111,34 @@ final class ChatController {
     }
 }
 
+/// Author-stated refusal rates for installed chat models, read from each model's card the first time it is listed.
+@Observable @MainActor
+final class RefusalCache {
+    static let shared = RefusalCache()
+    private(set) var reports: [String: RefusalReport] = [:]
+    private(set) var checked: Set<String> = []
+    private var inFlight: Set<String> = []
+
+    func ensure(_ repo: String) {
+        guard !checked.contains(repo), !inFlight.contains(repo) else { return }
+        inFlight.insert(repo)
+        Task { @MainActor in
+            let report = await HFClient.refusalReport(repo: repo, tags: [])
+            if let report { reports[repo] = report }
+            checked.insert(repo)
+            inFlight.remove(repo)
+        }
+    }
+}
+
+/// Chat: the conversation fills the window; one glass bar holds the message field and, as chips,
+/// the chat list, the settings and the model.
 struct ChatView: View {
     @Environment(AppState.self) private var app
     @State private var store = ChatStore.shared
     @State private var engine = ChatEngine.shared
     @State private var models = ModelStore.shared
     @State private var controller = ChatController.shared
-    @State private var settings = AppSettings.shared
-    @FocusState private var inputFocused: Bool
 
     /// Chat models are managed under Models › Chat.
     private func openChatModels() {
@@ -127,234 +147,309 @@ struct ChatView: View {
     }
 
     var body: some View {
-        HStack(spacing: 14) {
-            ChatSidebar(openModels: openChatModels)
-                .frame(width: 284)
-                .glassPanel()
-            conversation
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-        }
-        .padding(14)
-        .navigationTitle("Mirage")
-        .onAppear { inputFocused = true }
-    }
-
-    @ViewBuilder
-    private var conversation: some View {
-        if models.chatModels.isEmpty {
-            VStack(spacing: 14) {
-                Image(systemName: "bubble.left.and.bubble.right").font(.system(size: 50, weight: .light)).mirageGradient()
-                Text("Chat with an unlocked model").font(.title2.weight(.semibold))
-                Text("This tab lists only language models whose makers removed the built-in refusals (often labelled abliterated or uncensored). They run entirely on this Mac; nothing you type leaves it.")
-                    .multilineTextAlignment(.center).foregroundStyle(.secondary).frame(maxWidth: 440)
-                Button("Get a Chat Model", systemImage: "arrow.down.circle") { openChatModels() }
-                    .buttonStyle(.miragePrimaryLarge)
-            }
-            .padding(40)
-            .glassPanel(cornerRadius: 34)
-        } else {
-            VStack(spacing: 12) {
+        VStack(spacing: 0) {
+            if models.chatModels.isEmpty {
+                EmptyState(symbol: "bubble.left.and.bubble.right", title: "Chat with an unlocked model",
+                           message: "This tab lists only language models whose makers removed the built-in refusals (often labelled abliterated or uncensored). They run entirely on this Mac; nothing you type leaves it.") {
+                    Button("Get a Chat Model", systemImage: "arrow.down.circle") { openChatModels() }
+                        .buttonStyle(.stagePrimaryLarge).padding(.top, 6)
+                }
+            } else {
                 MessageList(conversation: store.current, streamingID: controller.streamingID)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                 if let notice = controller.problem ?? engine.notice {
                     Label(notice, systemImage: controller.problem != nil ? "exclamationmark.triangle.fill" : "info.circle")
-                        .font(.caption).foregroundStyle(controller.problem != nil ? AnyShapeStyle(.orange) : AnyShapeStyle(.secondary))
+                        .font(.system(size: 12)).foregroundStyle(controller.problem != nil ? Stage.amber : Stage.sec)
                         .fixedSize(horizontal: false, vertical: true)
-                        .padding(.horizontal, 6)
-                        .transition(.opacity)
+                        .frame(maxWidth: 700, alignment: .leading)
+                        .padding(.horizontal, 24).padding(.top, 6)
                 }
-                inputBar
-            }
-            .animation(.snappy(duration: 0.25), value: controller.problem)
-        }
-    }
-
-    private var inputBar: some View {
-        HStack(alignment: .bottom, spacing: 10) {
-            TextField("Message", text: $controller.draft, axis: .vertical)
-                .textFieldStyle(.plain)
-                .lineLimit(1...8)
-                .focused($inputFocused)
-                .onSubmit { controller.send() }
-                .padding(.vertical, 6)
-            if controller.isBusy {
-                Button("Stop", systemImage: "stop.fill") { controller.stop() }
-                    .buttonStyle(IconButtonStyle(size: 34)).help("Stop the reply")
-                    .transition(.scale.combined(with: .opacity))
-            } else {
-                Button("Send", systemImage: "arrow.up") { controller.send() }
-                    .buttonStyle(IconButtonStyle(size: 34, tinted: true))
-                    .disabled(controller.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                    .help("Send (Return). Option-Return adds a line.")
-                    .transition(.scale.combined(with: .opacity))
+                ChatBar(openModels: openChatModels)
             }
         }
-        .padding(.leading, 18).padding(.trailing, 8).padding(.vertical, 8)
-        .glassPanel(cornerRadius: 24)
-        .animation(.snappy(duration: 0.2), value: controller.isBusy)
     }
 }
 
-// MARK: - Sidebar
+// MARK: - Bar
 
-struct ChatSidebar: View {
+private struct ChatBar: View {
     let openModels: () -> Void
     @State private var store = ChatStore.shared
-    @State private var engine = ChatEngine.shared
-    @State private var models = ModelStore.shared
     @State private var controller = ChatController.shared
     @State private var settings = AppSettings.shared
-    @State private var showSettings = false
+    @FocusState private var inputFocused: Bool
+
+    var body: some View {
+        @Bindable var settings = settings
+        @Bindable var controller = controller
+        let selected = controller.selectedModel()
+        FloatingBar(maxWidth: 940) {
+            VStack(alignment: .leading, spacing: 9) {
+                HStack(alignment: .bottom, spacing: 8) {
+                    TextField("", text: $controller.draft, prompt: Text("Message").foregroundStyle(Stage.dim), axis: .vertical)
+                        .textFieldStyle(.plain)
+                        .font(.system(size: 15))
+                        .lineLimit(1...8)
+                        .focused($inputFocused)
+                        .onSubmit { controller.send() }
+                        .padding(.vertical, 10)
+                        .accessibilityLabel("Message")
+                    if controller.isBusy {
+                        Button { controller.stop() } label: {
+                            Image(systemName: "stop.fill").font(.system(size: 14, weight: .bold)).foregroundStyle(Stage.ink)
+                                .frame(width: 40, height: 40).background(Stage.white, in: Circle()).contentShape(Circle())
+                        }
+                        .buttonStyle(.plain).help("Stop the reply").accessibilityLabel("Stop the reply")
+                    } else {
+                        Button("Send", systemImage: "arrow.up") { controller.send() }
+                            .buttonStyle(IconButtonStyle(size: 40, tinted: true))
+                            .disabled(controller.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                            .help("Send (Return). Option-Return adds a line.")
+                    }
+                }
+                FlowLayout(spacing: 6, lineSpacing: 7) {
+                    PopoverChip(symbol: "bubble.left.and.bubble.right", title: "Chats", value: "\(store.conversations.count)",
+                                help: "Your conversations", width: 360) {
+                        ChatListPopover()
+                    }
+                    Button("New Chat", systemImage: "square.and.pencil") { _ = store.newConversation(); inputFocused = true }
+                        .buttonStyle(ChipButtonStyle())
+                    Button { settings.chatThinking.toggle() } label: {
+                        ChipLabel(title: "Reasoning", value: settings.chatThinking ? "On" : "Off", caret: false)
+                    }
+                    .buttonStyle(ChipButtonStyle())
+                    .help("Let the model reason first. Only affects models that can think before answering. Off gives faster, shorter replies.")
+                    .accessibilityLabel("Let the model reason first")
+                    .accessibilityValue(settings.chatThinking ? "On" : "Off")
+                    .flowTrailing()
+                    PopoverChip(title: "Creativity", value: String(format: "%.2f", settings.chatTemperature), width: 300) {
+                        LabeledSlider(title: "Creativity", value: $settings.chatTemperature, range: 0...1.5, step: 0.05,
+                                      display: String(format: "%.2f", settings.chatTemperature))
+                    }
+                    PopoverChip(symbol: "slider.horizontal.3", title: "Settings", help: "Reply length, context, sampling and instructions", width: 360) {
+                        ChatSettingsControls()
+                    }
+                    PopoverChip(symbol: "brain", value: selected.map { shortName($0.title) } ?? "Choose a model", help: "Chat model", width: 540) {
+                        ChatModelPopover(openModels: openModels)
+                    }
+                }
+            }
+        }
+        .onAppear { inputFocused = true }
+    }
+
+    private func shortName(_ title: String) -> String {
+        title.count > 26 ? String(title.prefix(25)) + "…" : title
+    }
+}
+
+/// Every adjustable chat setting.
+private struct ChatSettingsControls: View {
+    @State private var settings = AppSettings.shared
     @State private var showSampling = false
 
     var body: some View {
         @Bindable var settings = settings
-        VStack(alignment: .leading, spacing: 0) {
-            Button {
-                withAnimation(.snappy(duration: 0.25)) { _ = store.newConversation() }
-            } label: {
-                Label("New Chat", systemImage: "square.and.pencil").frame(maxWidth: .infinity)
-            }
-            .buttonStyle(.miragePrimary)
-            .padding(14)
-
-            ScrollView {
-                LazyVStack(spacing: 2) {
-                    ForEach(store.conversations) { c in
-                        ConversationRow(conversation: c, selected: c.id == store.currentID)
-                    }
-                }
-                .padding(.horizontal, 8)
-                .animation(.snappy(duration: 0.25), value: store.conversations.map(\.id))
-            }
-            .scrollIndicators(.never)
-
-            VStack(alignment: .leading, spacing: 10) {
-                Divider()
-                modelSection
-                DisclosureGroup(isExpanded: $showSettings) {
-                    ViewThatFits(in: .vertical) {
-                        settingsControls
-                        ScrollView { settingsControls.padding(.trailing, 4) }.scrollIndicators(.automatic)
-                    }
-                    .frame(maxHeight: 330)
-                } label: {
-                    SectionLabel("Settings")
-                }
-            }
-            .padding(14)
-        }
-    }
-
-    /// Every adjustable chat setting. Scrolls when the sidebar is too short to show it all.
-    private var settingsControls: some View {
-        @Bindable var settings = settings
-        return VStack(alignment: .leading, spacing: 10) {
-                        LabeledSlider(title: "Creativity", value: $settings.chatTemperature, range: 0...1.5, step: 0.05,
-                                      display: String(format: "%.2f", settings.chatTemperature))
-                        LabeledSlider(title: "Longest reply", value: $settings.chatMaxTokens, range: 256...16384, step: 256,
-                                      display: "\(Int(settings.chatMaxTokens)) tokens")
-                            .help("The most the model may write in one reply, including its reasoning.")
-                        LabeledSlider(title: "Context length", value: $settings.chatContext, range: 2048...131072, step: 2048,
-                                      display: "\(Int(settings.chatContext)) tokens")
-                            .help("How much of the conversation the model is given. Older messages beyond this are left out. Larger values use more memory and slow each reply.")
-                        SwitchRow(title: "Let the model reason first", isOn: $settings.chatThinking).font(.callout)
-                            .help("Only affects models that can think before answering. Off gives faster, shorter replies.")
-                        DisclosureGroup(isExpanded: $showSampling) {
-                            VStack(alignment: .leading, spacing: 10) {
-                                LabeledSlider(title: "Top-p", value: $settings.chatTopP, range: 0.05...1, step: 0.05,
-                                              display: settings.chatTopP >= 0.999 ? "Off" : String(format: "%.2f", settings.chatTopP))
-                                    .help("Limits word choice to the most likely options that together reach this probability.")
-                                LabeledSlider(title: "Top-k", value: $settings.chatTopK, range: 0...200, step: 5,
-                                              display: settings.chatTopK < 1 ? "Off" : "\(Int(settings.chatTopK))")
-                                    .help("Limits word choice to this many most likely options.")
-                                LabeledSlider(title: "Repetition penalty", value: $settings.chatRepetition, range: 1...1.5, step: 0.05,
-                                              display: settings.chatRepetition <= 1.001 ? "Off" : String(format: "%.2f", settings.chatRepetition))
-                                    .help("Discourages the model from repeating itself.")
-                                HStack {
-                                    Text("Seed").font(.callout)
-                                    TextField("Random", text: $settings.chatSeed).textFieldStyle(.roundedBorder).frame(width: 110)
-                                    Spacer()
-                                    Button("Reset All") { withAnimation(.snappy) { settings.resetChatDefaults() } }.buttonStyle(.softSmall)
-                                }
-                            }
-                            .padding(.top, 6)
-                        } label: {
-                            Text("Sampling").font(.callout).foregroundStyle(.secondary)
-                        }
-                        Text("Instructions for every chat").font(.callout)
-                        TextEditor(text: $settings.chatSystemPrompt)
-                            .font(.callout).scrollContentBackground(.hidden).padding(6)
-                            .frame(height: 70)
-                            .background(.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                    }
-                    .padding(.top, 8)
-    }
-
-    @ViewBuilder
-    private var modelSection: some View {
-        let chatModels = models.chatModels
-        let selected = controller.selectedModel()
-        VStack(alignment: .leading, spacing: 8) {
-            SectionLabel("Model")
-            if chatModels.isEmpty {
-                Text("No chat model installed.").font(.callout).foregroundStyle(.secondary)
-            } else {
-                Menu {
-                    ForEach(chatModels) { m in
-                        Button("\(m.title) · \(Format.bytes(m.sizeBytes))") {
-                            if settings.lastChatRepo != m.repo {
-                                settings.lastChatRepo = m.repo
-                                engine.unload(reason: nil)
-                            }
+        ScrollView {
+            VStack(alignment: .leading, spacing: 11) {
+                LabeledSlider(title: "Longest reply", value: $settings.chatMaxTokens, range: 256...16384, step: 256,
+                              display: "\(Int(settings.chatMaxTokens)) tokens")
+                    .help("The most the model may write in one reply, including its reasoning.")
+                LabeledSlider(title: "Context length", value: $settings.chatContext, range: 2048...131072, step: 2048,
+                              display: "\(Int(settings.chatContext)) tokens")
+                    .help("How much of the conversation the model is given. Older messages beyond this are left out. Larger values use more memory and slow each reply.")
+                SwitchRow(title: "Let the model reason first", isOn: $settings.chatThinking).font(.system(size: 13))
+                    .help("Only affects models that can think before answering. Off gives faster, shorter replies.")
+                StageDisclosure(title: "Sampling", isExpanded: $showSampling) {
+                    VStack(alignment: .leading, spacing: 10) {
+                        LabeledSlider(title: "Top-p", value: $settings.chatTopP, range: 0.05...1, step: 0.05,
+                                      display: settings.chatTopP >= 0.999 ? "Off" : String(format: "%.2f", settings.chatTopP))
+                            .help("Limits word choice to the most likely options that together reach this probability.")
+                        LabeledSlider(title: "Top-k", value: $settings.chatTopK, range: 0...200, step: 5,
+                                      display: settings.chatTopK < 1 ? "Off" : "\(Int(settings.chatTopK))")
+                            .help("Limits word choice to this many most likely options.")
+                        LabeledSlider(title: "Repetition penalty", value: $settings.chatRepetition, range: 1...1.5, step: 0.05,
+                                      display: settings.chatRepetition <= 1.001 ? "Off" : String(format: "%.2f", settings.chatRepetition))
+                            .help("Discourages the model from repeating itself.")
+                        HStack {
+                            Text("Seed").font(.system(size: 13))
+                            TextField("", text: $settings.chatSeed, prompt: Text("Random").foregroundStyle(Stage.dim))
+                                .textFieldStyle(.plain).font(.system(size: 13, design: .monospaced))
+                                .padding(.horizontal, 10).frame(width: 130, height: 28).stageWell(9)
+                                .accessibilityLabel("Seed")
+                            Spacer()
                         }
                     }
-                } label: {
-                    HStack(spacing: 8) {
-                        Image(systemName: "brain").mirageGradient()
-                        Text(selected?.title ?? "Choose").lineLimit(1).truncationMode(.middle)
-                        Spacer()
-                        Image(systemName: "chevron.up.chevron.down").imageScale(.small).foregroundStyle(.secondary)
-                    }
-                    .padding(9).contentShape(Rectangle())
                 }
-                .menuStyle(.button).buttonStyle(.plain)
-                .background(.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
-
-                HStack(spacing: 6) {
-                    statusDot
-                    Text(statusText).font(.caption).foregroundStyle(.secondary).lineLimit(2)
-                        .contentTransition(.numericText())
+                Text("Instructions for every chat").font(.system(size: 13))
+                TextEditor(text: $settings.chatSystemPrompt)
+                    .font(.system(size: 13)).scrollContentBackground(.hidden).scrollIndicators(.never).padding(6)
+                    .frame(height: 76)
+                    .stageWell(10)
+                    .accessibilityLabel("Instructions for every chat")
+                HStack {
                     Spacer()
-                    switch engine.state {
-                    case .ready:
-                        Button("Unload") { engine.unload(reason: nil) }.buttonStyle(.softSmall)
-                            .help("Free the model's memory. It reloads when you send a message.")
-                    case .loading:
-                        ProgressView().controlSize(.small)
-                    default:
-                        if let selected {
-                            Button("Load") { Task { _ = await engine.load(selected) } }.buttonStyle(.softSmall)
+                    Button("Reset All", systemImage: "arrow.counterclockwise") { settings.resetChatDefaults() }.buttonStyle(.softSmall)
+                        .help("Put creativity, lengths and sampling back to their defaults")
+                }
+            }
+            .padding(.trailing, 2)
+        }
+        .scrollIndicators(.automatic)
+        .frame(maxHeight: 460)
+    }
+}
+
+/// The chat list, in a popover: pick, delete or start a conversation.
+private struct ChatListPopover: View {
+    @Environment(\.dismiss) private var dismiss
+    @State private var store = ChatStore.shared
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("Chats").font(.system(size: 13, weight: .bold))
+                Spacer()
+                Button("New Chat", systemImage: "square.and.pencil") { _ = store.newConversation(); dismiss() }
+                    .buttonStyle(.softSmall)
+            }
+            .padding(.horizontal, 6)
+            if store.conversations.isEmpty {
+                Text("No conversations yet.").font(.system(size: 13)).foregroundStyle(Stage.sec).padding(6)
+            } else {
+                ScrollView {
+                    LazyVStack(spacing: 2) {
+                        ForEach(store.conversations) { c in
+                            ConversationRow(conversation: c, selected: c.id == store.currentID) { dismiss() }
                         }
                     }
                 }
-                .animation(.snappy(duration: 0.2), value: engine.state)
+                .frame(maxHeight: 380)
             }
-            Button("Manage Chat Models", systemImage: "shippingbox") { openModels() }
-                .buttonStyle(.softSmall).help("Download or remove chat models under Models › Chat")
         }
+        .padding(-6)
+    }
+}
+
+struct ConversationRow: View {
+    let conversation: Conversation
+    let selected: Bool
+    var picked: () -> Void = {}
+    @State private var hovering = false
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Button { ChatStore.shared.currentID = conversation.id; picked() } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: "checkmark").font(.system(size: 11, weight: .bold)).opacity(selected ? 1 : 0)
+                    Text(conversation.title).font(.system(size: 13, weight: selected ? .semibold : .regular)).lineLimit(1)
+                    Spacer(minLength: 6)
+                    Text(relativeDate(conversation.updated)).font(.system(size: 11.5)).foregroundStyle(Stage.sec).monospacedDigit()
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityAddTraits(selected ? .isSelected : [])
+            Button("Delete", systemImage: "trash", role: .destructive) { ChatStore.shared.delete(conversation.id) }
+                .buttonStyle(IconButtonStyle(size: 22, bare: true)).help("Delete this chat")
+                .opacity(hovering || selected ? 1 : 0.35)
+                .accessibilityLabel("Delete chat \(conversation.title)")
+        }
+        .padding(.leading, 9).padding(.trailing, 5).frame(height: 34)
+        .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(Color.white.opacity(selected ? 0.10 : hovering ? 0.07 : 0)))
+        .onHover { hovering = $0 }
+    }
+}
+
+/// The installed chat models with their stated refusal rate and fit; pick, load or unload one.
+private struct ChatModelPopover: View {
+    let openModels: () -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var engine = ChatEngine.shared
+    @State private var models = ModelStore.shared
+    @State private var controller = ChatController.shared
+    @State private var settings = AppSettings.shared
+    @State private var refusals = RefusalCache.shared
+
+    var body: some View {
+        let selected = controller.selectedModel()
+        VStack(alignment: .leading, spacing: 4) {
+            HStack {
+                Text("Unlocked chat models on this Mac").font(.system(size: 13, weight: .bold))
+                Spacer()
+                Button("Manage Chat Models", systemImage: "shippingbox") { dismiss(); openModels() }
+                    .buttonStyle(.softSmall).help("Download or remove chat models under Models › Chat")
+            }
+            .padding(.bottom, 4)
+            ScrollView {
+                VStack(spacing: 2) {
+                    ForEach(models.chatModels) { m in
+                        row(m, isSelected: m.repo == selected?.repo)
+                    }
+                }
+            }
+            .frame(maxHeight: 300)
+            Text("Refusal rates are stated by each model's author, not verified by Mirage.")
+                .font(.system(size: 11.5)).foregroundStyle(Stage.sec).padding(.top, 4)
+        }
+        .onAppear { for m in models.chatModels { refusals.ensure(m.repo) } }
     }
 
-    private var statusDot: some View {
-        let color: Color = {
-            switch engine.state {
-            case .ready: return .green
-            case .loading: return .orange
-            case .failed: return .red
-            case .idle: return .secondary
+    private func row(_ m: InstalledModel, isSelected: Bool) -> some View {
+        let fit = MemoryPlanner.chatFit(residentGB: m.footprint.residentGB, memoryLimitGB: settings.memoryLimitGB)
+        return HStack(spacing: 8) {
+            Button {
+                if settings.lastChatRepo != m.repo {
+                    settings.lastChatRepo = m.repo
+                    engine.unload(reason: nil)
+                }
+            } label: {
+                HStack(spacing: 9) {
+                    Image(systemName: "checkmark").font(.system(size: 11, weight: .bold)).opacity(isSelected ? 1 : 0)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(m.title).font(.system(size: 13, weight: .semibold)).lineLimit(1).truncationMode(.middle)
+                        if isSelected {
+                            HStack(spacing: 5) {
+                                Circle().fill(statusColor).frame(width: 6, height: 6)
+                                Text(statusText).lineLimit(2)
+                            }
+                            .font(.system(size: 11.5)).foregroundStyle(engine.state == .ready ? Stage.green : Stage.sec)
+                        } else {
+                            Text([m.quantLabel, Format.bytes(m.sizeBytes)].compactMap { $0 }.joined(separator: " · "))
+                                .font(.system(size: 11.5)).foregroundStyle(Stage.sec)
+                        }
+                    }
+                    Spacer(minLength: 6)
+                }
+                .contentShape(Rectangle())
             }
-        }()
-        return Circle().fill(color).frame(width: 7, height: 7)
+            .buttonStyle(.plain)
+            .accessibilityAddTraits(isSelected ? .isSelected : [])
+            RefusalBadge(report: refusals.reports[m.repo], checked: refusals.checked.contains(m.repo))
+            FitBadge(fit: fit, compact: true)
+            if isSelected {
+                switch engine.state {
+                case .ready:
+                    Button("Unload") { engine.unload(reason: nil) }.buttonStyle(.softSmall)
+                        .help("Free the model's memory. It reloads when you send a message.")
+                case .loading:
+                    ProgressView().controlSize(.small)
+                default:
+                    Button("Load") { Task { _ = await engine.load(m) } }.buttonStyle(.softSmall)
+                }
+            }
+        }
+        .padding(.horizontal, 9).padding(.vertical, 8)
+        .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color.white.opacity(isSelected ? 0.10 : 0)))
+    }
+
+    private var statusColor: Color {
+        switch engine.state {
+        case .ready: return Stage.green
+        case .loading: return Stage.amber
+        case .failed: return Stage.red
+        case .idle: return Color.white.opacity(0.6)
+        }
     }
 
     private var statusText: String {
@@ -364,38 +459,6 @@ struct ChatSidebar: View {
         case .ready: return engine.memoryGB > 0.1 ? "Loaded · \(Format.gb(engine.memoryGB)) in use" : "Loaded"
         case .failed(let message): return message
         }
-    }
-}
-
-struct ConversationRow: View {
-    let conversation: Conversation
-    let selected: Bool
-    @State private var hovering = false
-
-    var body: some View {
-        Button { ChatStore.shared.currentID = conversation.id } label: {
-            HStack(spacing: 6) {
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(conversation.title).lineLimit(1).fontWeight(selected ? .semibold : .regular)
-                    Text(relativeDate(conversation.updated)).font(.caption2).foregroundStyle(.tertiary)
-                }
-                Spacer(minLength: 0)
-                if hovering {
-                    Button("Delete", systemImage: "trash", role: .destructive) {
-                        withAnimation(.snappy(duration: 0.25)) { ChatStore.shared.delete(conversation.id) }
-                    }
-                    .buttonStyle(IconButtonStyle(size: 22)).help("Delete this chat")
-                    .transition(.opacity)
-                }
-            }
-            .padding(.horizontal, 10).padding(.vertical, 7)
-            .background(RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .fill(.primary.opacity(selected ? 0.12 : hovering ? 0.06 : 0)))
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .onHover { hovering = $0 }
-        .animation(.easeOut(duration: 0.12), value: hovering)
     }
 }
 
@@ -409,7 +472,11 @@ struct MessageList: View {
         if let conversation, !conversation.messages.isEmpty {
             ScrollViewReader { proxy in
                 ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 14) {
+                    // Not lazy: with every row measured, the view can open at the newest message.
+                    VStack(alignment: .leading, spacing: 20) {
+                        Text("\(conversation.title) · \(relativeDate(conversation.updated))")
+                            .font(.system(size: 12)).foregroundStyle(Stage.sec).lineLimit(1)
+                            .frame(maxWidth: .infinity)
                         ForEach(conversation.messages) { message in
                             MessageRow(message: message, streaming: message.id == streamingID,
                                        isLast: message.id == conversation.messages.last?.id)
@@ -417,24 +484,20 @@ struct MessageList: View {
                         }
                         Color.clear.frame(height: 1).id("bottom")
                     }
-                    .padding(.horizontal, 6).padding(.vertical, 8)
-                    .frame(maxWidth: 820)
+                    .padding(.horizontal, 24).padding(.vertical, 12)
+                    .frame(maxWidth: 748)
                     .frame(maxWidth: .infinity)
                 }
                 .scrollIndicators(.never)
+                .defaultScrollAnchor(.bottom)
                 .onChange(of: conversation.messages.last?.text.count) { proxy.scrollTo("bottom", anchor: .bottom) }
-                .onChange(of: conversation.messages.count) { withAnimation(.snappy) { proxy.scrollTo("bottom", anchor: .bottom) } }
+                .onChange(of: conversation.messages.count) { proxy.scrollTo("bottom", anchor: .bottom) }
                 .onChange(of: conversation.id) { proxy.scrollTo("bottom", anchor: .bottom) }
-                .onAppear { proxy.scrollTo("bottom", anchor: .bottom) }
+                .onAppear { DispatchQueue.main.async { proxy.scrollTo("bottom", anchor: .bottom) } }
             }
         } else {
-            VStack(spacing: 10) {
-                Image(systemName: "bubble.left.and.bubble.right").font(.system(size: 40, weight: .light)).mirageGradient()
-                Text("Start a conversation").font(.title3.weight(.semibold))
-                Text("The model loads the first time you send a message and stays ready until it has been idle for ten minutes.")
-                    .multilineTextAlignment(.center).foregroundStyle(.secondary).frame(maxWidth: 380)
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            EmptyState(symbol: "bubble.left.and.bubble.right", title: "Start a conversation",
+                       message: "The model loads the first time you send a message and stays ready until it has been idle for ten minutes.")
         }
     }
 }
@@ -450,75 +513,72 @@ struct MessageRow: View {
     var body: some View {
         if message.role == "user" {
             HStack {
-                Spacer(minLength: 60)
+                Spacer(minLength: 80)
                 Text(message.text)
+                    .font(.system(size: 15, weight: .medium))
                     .textSelection(.enabled)
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 14).padding(.vertical, 9)
-                    .background(Brand.gradient.opacity(0.85), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+                    .foregroundStyle(Stage.ink)
+                    .padding(.horizontal, 17).padding(.vertical, 10)
+                    .background(Stage.white, in: UnevenRoundedRectangle(topLeadingRadius: 21, bottomLeadingRadius: 21, bottomTrailingRadius: 6, topTrailingRadius: 21, style: .continuous))
             }
-            .transition(.move(edge: .bottom).combined(with: .opacity))
         } else {
-            VStack(alignment: .leading, spacing: 8) {
+            VStack(alignment: .leading, spacing: 9) {
                 if let thinking = message.thinking, !thinking.isEmpty {
-                    DisclosureGroup(isExpanded: $showThinking) {
-                        Text(thinking).font(.callout).foregroundStyle(.secondary).textSelection(.enabled)
-                            .frame(maxWidth: .infinity, alignment: .leading).padding(.top, 4)
-                    } label: {
-                        Label(streaming && message.text.isEmpty ? "Thinking…" : "Reasoning", systemImage: "brain")
-                            .font(.caption.weight(.medium)).foregroundStyle(.secondary)
+                    StageDisclosure(title: streaming && message.text.isEmpty ? "Thinking…" : "Reasoning", isExpanded: $showThinking) {
+                        Text(thinking).font(.system(size: 13)).foregroundStyle(Stage.sec).textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
                     }
                 }
                 if !message.text.isEmpty {
                     MarkdownText(text: message.text)
                 } else if !streaming, message.hitLimit == true {
                     Text("The model used the whole reply length on its reasoning and never got to an answer.")
-                        .font(.callout).foregroundStyle(.secondary)
-                } else if streaming {
-                    ProgressView().controlSize(.small)
+                        .font(.system(size: 13)).foregroundStyle(Stage.sec)
+                } else if streaming, (message.thinking ?? "").isEmpty {
+                    Label("Thinking…", systemImage: "brain").font(.system(size: 13, weight: .semibold)).foregroundStyle(Stage.sec)
                 }
                 if !streaming, message.hitLimit == true {
-                    HStack(spacing: 8) {
+                    FlowLayout(spacing: 8, lineSpacing: 6) {
                         Label("Stopped at the reply length limit (\(Int(AppSettings.shared.chatMaxTokens)) tokens).", systemImage: "scissors")
-                            .font(.caption).foregroundStyle(.orange)
+                            .font(.system(size: 12)).foregroundStyle(Stage.amber)
                         if isLast {
                             Button("Continue") { ChatController.shared.continueReply() }.buttonStyle(.softSmall)
                         }
-                        Text("Raise “Longest reply” under Settings to allow more.").font(.caption).foregroundStyle(.tertiary)
+                        Text("Raise “Longest reply” under Settings to allow more.").font(.system(size: 12)).foregroundStyle(Stage.sec)
                     }
                 }
-                HStack(spacing: 8) {
-                    if !streaming {
+                if !streaming {
+                    FlowLayout(spacing: 4, lineSpacing: 4) {
                         Button(copied ? "Copied" : "Copy", systemImage: copied ? "checkmark" : "doc.on.doc") {
                             NSPasteboard.general.clearContents()
                             NSPasteboard.general.setString(message.text, forType: .string)
                             copied = true
                         }
-                        .buttonStyle(IconButtonStyle(size: 22)).help("Copy the reply")
+                        .buttonStyle(GhostButtonStyle()).help("Copy the reply")
                         if isLast {
                             Button("Try Again", systemImage: "arrow.clockwise") { ChatController.shared.regenerate() }
-                                .buttonStyle(IconButtonStyle(size: 22)).help("Replace this reply with a new one")
+                                .buttonStyle(GhostButtonStyle()).help("Replace this reply with a new one")
                         }
                         if let speed = message.speed {
-                            Text(String(format: "%.0f tokens/s", speed)).font(.caption2).foregroundStyle(.tertiary).monospacedDigit()
+                            Text(String(format: "%.0f tokens/s", speed)).padding(.leading, 6)
                         }
                         if let used = message.contextTokens {
-                            Text("context \(used) of \(Int(AppSettings.shared.chatContext))").font(.caption2).foregroundStyle(.tertiary).monospacedDigit()
+                            Text("· context \(used) of \(Int(AppSettings.shared.chatContext))")
                                 .help("Tokens of conversation the model was given for this reply.")
                         }
                         if let dropped = message.droppedMessages {
-                            Text("\(dropped) older message\(dropped == 1 ? "" : "s") left out").font(.caption2).foregroundStyle(.orange)
+                            Text("· \(dropped) older message\(dropped == 1 ? "" : "s") left out").foregroundStyle(Stage.amber)
                                 .help("The conversation is longer than the context length, so the oldest messages were not sent. Raise Context length under Settings to include more.")
                         }
                     }
+                    .font(.system(size: 12)).foregroundStyle(Stage.sec).monospacedDigit()
+                    .opacity(hovering || isLast ? 1 : 0.55)
                 }
-                .opacity(hovering || isLast ? 1 : 0)
             }
-            .padding(.horizontal, 14).padding(.vertical, 11)
+            .frame(maxWidth: 640, alignment: .leading)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+            .contentShape(Rectangle())
             .onHover { hovering = $0 }
-            .animation(.easeOut(duration: 0.15), value: hovering)
         }
     }
 }
@@ -554,12 +614,13 @@ struct MarkdownText: View {
                         .textSelection(.enabled)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .padding(10)
-                        .background(.black.opacity(0.28), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        .background(.black.opacity(0.35), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                 } else {
                     Text((try? AttributedString(markdown: block.body,
                                                 options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace))) ?? AttributedString(block.body))
+                        .font(.system(size: 15))
                         .textSelection(.enabled)
-                        .lineSpacing(2)
+                        .lineSpacing(4)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
             }
@@ -693,60 +754,19 @@ final class ChatModelSearch {
 struct RefusalBadge: View {
     let report: RefusalReport?
     let checked: Bool
+    /// Only the figure, for places where a heading already says "refuses".
+    var short = false
 
     var body: some View {
         if let report {
-            let color: Color = report.rate <= 0.05 ? .green : report.rate <= 0.15 ? .orange : .red
-            Label("Refuses \(report.percentText)", systemImage: report.rate <= 0.0001 ? "checkmark.seal.fill" : "hand.raised")
-                .font(.caption.weight(.medium)).foregroundStyle(color).lineLimit(1).fixedSize()
-                .padding(.horizontal, 8).padding(.vertical, 3)
-                .background(color.opacity(0.14), in: Capsule())
+            let color: Color = report.rate <= 0.05 ? Stage.green : report.rate <= 0.15 ? Stage.amber : Stage.red
+            Pill(text: short ? report.percentText : "Refuses \(report.percentText)",
+                 symbol: report.rate <= 0.0001 ? "checkmark" : "hand.raised.fill", color: color)
                 .help("Stated by the model's author\(report.fromBase ? " on the card of the model this was converted from" : "") (\(report.figure)), not verified by Mirage:\n“\(report.snippet)”")
+                .accessibilityLabel("Refuses \(report.percentText), stated by the author")
         } else {
-            Text(checked ? "Rate not stated" : "Reading card…")
-                .font(.caption).foregroundStyle(.tertiary).lineLimit(1).fixedSize()
-                .padding(.horizontal, 8).padding(.vertical, 3)
-                .background(.primary.opacity(0.05), in: Capsule())
+            Pill(text: checked ? "Rate not stated" : "Reading card…", color: Stage.sec)
                 .help(checked ? "This model's card gives no measured refusal rate." : "")
         }
-    }
-}
-
-struct ChatModelRow: View {
-    let model: HFModel
-    let search: ChatModelSearch
-    @State private var settings = AppSettings.shared
-
-    var body: some View {
-        let bytes = search.sizes[model.id]
-        let fit = bytes.map { MemoryPlanner.chatFit(weightBytes: $0, memoryLimitGB: settings.memoryLimitGB) }
-        HStack(spacing: 12) {
-            VStack(alignment: .leading, spacing: 3) {
-                Text(model.id.split(separator: "/").last.map(String.init) ?? model.id).fontWeight(.medium).lineLimit(1).truncationMode(.middle)
-                HStack(spacing: 6) {
-                    Text(model.id.split(separator: "/").first.map(String.init) ?? "").font(.caption).foregroundStyle(.secondary)
-                    if let q = model.quantLabel { Tag(text: q) }
-                    if let bytes { Tag(text: Format.bytes(bytes)) }
-                    Label(Format.count(model.downloads ?? 0), systemImage: "arrow.down.to.line").font(.caption).foregroundStyle(.tertiary)
-                }
-            }
-            Spacer(minLength: 8)
-            if search.customCode.contains(model.id) {
-                Label("Runs its own code", systemImage: "exclamationmark.shield").font(.caption.weight(.medium))
-                    .foregroundStyle(.orange).lineLimit(1).fixedSize()
-                    .padding(.horizontal, 8).padding(.vertical, 3).background(.orange.opacity(0.14), in: Capsule())
-                    .help("This model ships program code that runs on your Mac when it loads. Mirage has not reviewed it.")
-            }
-            RefusalBadge(report: search.refusals[model.id], checked: search.checked.contains(model.id))
-            if let fit { FitBadge(fit: fit, compact: true) }
-            Button("Model Card", systemImage: "safari") { NSWorkspace.shared.open(HFClient.pageURL(model.id)) }
-                .buttonStyle(IconButtonStyle(size: 26)).help("Open this model's card on Hugging Face")
-            DownloadControl(repo: model.id, title: model.id.split(separator: "/").last.map(String.init) ?? model.id,
-                            tags: model.tags, library: model.libraryName,
-                            blocked: fit == .tooLarge && !settings.unlockLimits)
-                .frame(width: 200)
-        }
-        .padding(.vertical, 4)
-        .task { await search.size(for: model.id) }
     }
 }

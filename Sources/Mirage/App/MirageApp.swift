@@ -225,7 +225,9 @@ final class AppState {
     var kindFilter: MediaKind?
     var showDownloads = false
     /// Which part of the Models screen is showing.
-    var modelsTab: ModelsTab = .recommended
+    var modelsTab: ModelsTab = .overview
+    /// Which section of This Mac is showing.
+    var macSection: MacSection = .memory
     /// Image shown in the full-window viewer.
     var lightbox: GalleryItem?
     /// The toolbar's Upscale panel, and the image it should open with (nil lets the user pick one).
@@ -368,6 +370,7 @@ struct MirageApp: App {
             CommandGroup(replacing: .newItem) {}
             CommandGroup(after: .appInfo) {
                 Button("Check for Updates…") {
+                    app.macSection = .updates
                     app.section = .engines
                     Task { await Updater.shared.check() }
                 }

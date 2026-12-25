@@ -73,7 +73,6 @@ final class AppSettings {
     var memoryLimitGB: Double { didSet { d.set(memoryLimitGB, forKey: "memoryLimitGB") } }
     var stopOnCritical: Bool { didSet { d.set(stopOnCritical, forKey: "stopOnCritical") } }
     var unlockLimits: Bool { didSet { d.set(unlockLimits, forKey: "unlockLimits") } }
-    var animatedBackdrop: Bool { didSet { d.set(animatedBackdrop, forKey: "animatedBackdrop") } }
     /// Off unless the user turns it on: lets chat models run program code shipped in their own repo.
     var allowCustomCode: Bool { didSet { d.set(allowCustomCode, forKey: "allowCustomCode") } }
     /// Folder for generated images, and a separate one for videos.
@@ -117,12 +116,11 @@ final class AppSettings {
     }
 
     private init() {
-        d.register(defaults: ["autoMemory": true, "stopOnCritical": true, "animatedBackdrop": true, "memoryLimitGB": 0.0])
+        d.register(defaults: ["autoMemory": true, "stopOnCritical": true, "memoryLimitGB": 0.0])
         autoMemory = d.bool(forKey: "autoMemory")
         memoryLimitGB = d.double(forKey: "memoryLimitGB")
         stopOnCritical = d.bool(forKey: "stopOnCritical")
         unlockLimits = d.bool(forKey: "unlockLimits")
-        animatedBackdrop = d.bool(forKey: "animatedBackdrop")
         allowCustomCode = d.bool(forKey: "allowCustomCode")
         let legacy = d.string(forKey: "outputPath")
         imagePath = d.string(forKey: "imagePath") ?? legacy ?? Paths.defaultImageDir.path

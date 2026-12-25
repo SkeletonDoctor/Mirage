@@ -2,6 +2,43 @@ import SwiftUI
 
 // MARK: - Gallery
 
+/// Rows of pictures at their true shapes, each row stretched to the window's width.
+enum JustifiedRows {
+    struct Row: Identifiable {
+        let id: UUID
+        var items: [GalleryItem] = []
+        var widths: [CGFloat] = []
+        var height: CGFloat = 0
+    }
+
+    static func aspect(_ item: GalleryItem) -> CGFloat {
+        min(2.6, max(0.5, CGFloat(max(item.params.width, 1)) / CGFloat(max(item.params.height, 1))))
+    }
+
+    /// Plain arithmetic over the items; cheap enough to run on every layout.
+    static func make(_ items: [GalleryItem], width: CGFloat, target: CGFloat, gap: CGFloat) -> [Row] {
+        guard width > 40 else { return [] }
+        var rows: [Row] = []
+        var current: [GalleryItem] = []
+        var sum: CGFloat = 0
+        func close(justify: Bool) {
+            guard let first = current.first else { return }
+            let gaps = gap * CGFloat(current.count - 1)
+            var height = (width - gaps) / max(sum, 0.01)
+            if !justify { height = min(height, target * 1.15) }
+            rows.append(Row(id: first.id, items: current, widths: current.map { (aspect($0) * height).rounded(.down) }, height: height.rounded(.down)))
+            current = []; sum = 0
+        }
+        for item in items {
+            current.append(item)
+            sum += aspect(item)
+            if sum * target + gap * CGFloat(current.count - 1) >= width { close(justify: true) }
+        }
+        close(justify: false)
+        return rows
+    }
+}
+
 struct GalleryView: View {
     @Environment(AppState.self) private var app
     @State private var gallery = Gallery.shared
@@ -22,299 +59,476 @@ struct GalleryView: View {
 
     var body: some View {
         let items = filtered
-        VStack(spacing: 0) {
-            HStack(spacing: 12) {
-                KindFilter(kind: $kind)
-                Button(favoritesOnly ? "Showing Favourites" : "Favourites", systemImage: favoritesOnly ? "star.fill" : "star") {
-                    withAnimation(.snappy) { favoritesOnly.toggle() }
-                }
-                .buttonStyle(ChipButtonStyle(selected: favoritesOnly)).help("Show only favourites")
-                HStack(spacing: 6) {
-                    Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
-                    TextField("Search prompts", text: $search).textFieldStyle(.plain)
-                    if !search.isEmpty {
-                        Button("Clear", systemImage: "xmark.circle.fill") { search = "" }
-                            .buttonStyle(.plain).labelStyle(.iconOnly).foregroundStyle(.secondary)
-                    }
-                }
-                .padding(.horizontal, 12).padding(.vertical, 6)
-                .frame(maxWidth: 260)
-                .glassEffect(.regular, in: Capsule())
-                Text("\(items.count) item\(items.count == 1 ? "" : "s")").font(.callout).foregroundStyle(.secondary)
-                    .contentTransition(.numericText())
-                Spacer()
-                Button("Images Folder", systemImage: "photo.on.rectangle") { NSWorkspace.shared.open(settings.outputDir(for: .image)) }
-                    .buttonStyle(.soft).help("Open the folder images are saved to")
-                Button("Videos Folder", systemImage: "film.stack") { NSWorkspace.shared.open(settings.outputDir(for: .video)) }
-                    .buttonStyle(.soft).help("Open the folder videos are saved to")
-            }
-            .padding(.horizontal, 18).padding(.top, 12).padding(.bottom, 6)
-
+        ZStack {
             if items.isEmpty && !gallery.items.isEmpty {
-                ContentUnavailableView("Nothing matches", systemImage: "magnifyingglass",
-                                       description: Text("Try a different search or filter."))
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                EmptyState(symbol: "magnifyingglass", title: "Nothing matches", message: "Try a different search or filter.")
             } else if items.isEmpty {
-                ContentUnavailableView {
-                    Label("Nothing here yet", systemImage: "square.grid.2x2")
-                } description: {
-                    Text("Everything you generate is saved and shown here. You can change the folders under This Mac.")
-                } actions: {
-                    Button("Create Something") { app.section = .create }.buttonStyle(.miragePrimary)
+                EmptyState(symbol: "square.grid.2x2", title: "Nothing here yet",
+                           message: "Everything you generate is saved and shown here. You can change the folders under This Mac.") {
+                    Button("Create Something") { app.section = .create }.buttonStyle(.stagePrimaryLarge).padding(.top, 6)
                 }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
-                ScrollView {
-                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 190, maximum: 280), spacing: 14)], spacing: 14) {
-                        ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
-                            Button { opened = item } label: {
-                                Thumbnail(url: item.url, side: 280)
-                                    .aspectRatio(1, contentMode: .fit)
-                                    .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
-                                    .overlay(alignment: .bottomLeading) {
-                                        HStack(spacing: 4) {
-                                            Image(systemName: item.kind == .video ? "play.fill" : "photo")
-                                            Text(verbatim: item.kind == .video ? String(format: "%.1fs", item.params.seconds) : "\(item.params.width)×\(item.params.height)")
-                                        }
-                                        .font(.caption2.weight(.medium))
-                                        .padding(.horizontal, 8).padding(.vertical, 4)
-                                        .glassEffect(.regular, in: Capsule()).padding(8)
+                GeometryReader { geo in
+                    let gap: CGFloat = 6
+                    let width = geo.size.width - 16
+                    let target = min(300, max(170, width / 5.2))
+                    let rows = JustifiedRows.make(items, width: width, target: target, gap: gap)
+                    ScrollView {
+                        LazyVStack(alignment: .leading, spacing: gap) {
+                            ForEach(rows) { row in
+                                HStack(spacing: gap) {
+                                    ForEach(Array(row.items.enumerated()), id: \.element.id) { index, item in
+                                        GalleryTile(item: item) { opened = item }
+                                            .frame(width: row.widths[index], height: row.height)
                                     }
-                                    .overlay(alignment: .topTrailing) {
-                                        if item.isFavorite {
-                                            Image(systemName: "star.fill").font(.caption).foregroundStyle(.yellow)
-                                                .padding(6).background(.black.opacity(0.45), in: Circle()).padding(8)
-                                                .transition(.scale.combined(with: .opacity))
-                                        }
-                                    }
-                            }
-                            .buttonStyle(.plain)
-                            .hoverLift(1.035)
-                            .appearStagger(index)
-                            .help(item.params.prompt)
-                            .contextMenu {
-                                Button(item.isFavorite ? "Remove Favourite" : "Favourite") { withAnimation(.snappy) { gallery.toggleFavorite(item) } }
-                                if item.kind == .image {
-                                    Button("Upscale…") { app.upscaleHubItem = item; app.showUpscaleHub = true }
                                 }
-                                Button("Make Another") { app.makeAnother(of: item) }
-                                Button("Reuse Settings") { app.composer.reuse(item.params); app.section = .create }
-                                Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([item.url]) }
-                                Divider()
-                                Button("Move to Trash", role: .destructive) { withAnimation { gallery.delete(item) } }
                             }
-                            .transition(.scale(scale: 0.9).combined(with: .opacity))
                         }
+                        .padding(.horizontal, 8).padding(.top, 2).padding(.bottom, 104)
                     }
-                    .padding(18)
-                    .animation(.spring(response: 0.45, dampingFraction: 0.85), value: items.map(\.id))
+                    .scrollIndicators(.never)
                 }
             }
         }
-        .navigationTitle("Mirage")
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .overlay(alignment: .bottom) { bar(count: items.count) }
         .onChange(of: gallery.items.map(\.id)) { _, ids in
             if let current = opened, !ids.contains(current.id) { opened = nil }
         }
         .sheet(item: $opened) { item in
-            VStack(spacing: 0) {
-                ResultView(item: gallery.items.first { $0.id == item.id } ?? item)
-                    .padding(14)
-                HStack { Spacer(); Button("Done") { opened = nil }.buttonStyle(.soft).keyboardShortcut(.defaultAction) }.padding(12)
+            ItemSheet(item: gallery.items.first { $0.id == item.id } ?? item) { opened = nil }
+        }
+    }
+
+    private func bar(count: Int) -> some View {
+        FloatingBar(maxWidth: 980) {
+            FlowLayout(spacing: 8, lineSpacing: 8) {
+                SearchField(prompt: "Search prompts", text: $search).frame(width: 240)
+                StageSegments(items: [.init(value: MediaKind?.none, title: "All"),
+                                      .init(value: MediaKind?.some(.image), title: "Images", symbol: "photo"),
+                                      .init(value: MediaKind?.some(.video), title: "Videos", symbol: "film")],
+                              selection: $kind, height: 34)
+                Button(favoritesOnly ? "Showing Favourites" : "Favourites", systemImage: favoritesOnly ? "star.fill" : "star") {
+                    favoritesOnly.toggle()
+                }
+                .buttonStyle(ChipButtonStyle(selected: favoritesOnly, height: 34)).help("Show only favourites")
+                .accessibilityAddTraits(favoritesOnly ? .isSelected : [])
+                HStack(spacing: 8) {
+                    Text("\(count) item\(count == 1 ? "" : "s")").font(.system(size: 12.5)).foregroundStyle(Stage.sec).monospacedDigit()
+                        .padding(.horizontal, 4)
+                    Button("Images", systemImage: "folder") { NSWorkspace.shared.open(settings.outputDir(for: .image)) }
+                        .buttonStyle(ChipButtonStyle(height: 34)).help("Open the folder images are saved to")
+                        .accessibilityLabel("Images Folder")
+                    Button("Videos", systemImage: "folder") { NSWorkspace.shared.open(settings.outputDir(for: .video)) }
+                        .buttonStyle(ChipButtonStyle(height: 34)).help("Open the folder videos are saved to")
+                        .accessibilityLabel("Videos Folder")
+                }
+                .flowTrailing()
             }
-            .frame(minWidth: 760, minHeight: 600)
         }
     }
 }
 
-/// All / Image / Video filter.
-struct KindFilter: View {
-    @Binding var kind: MediaKind?
+/// One picture in the mosaic. Its actions appear while the pointer is over it.
+private struct GalleryTile: View {
+    @Environment(AppState.self) private var app
+    let item: GalleryItem
+    let open: () -> Void
+    @State private var hovering = false
+
     var body: some View {
-        SlidingSegments(items: [.init(value: MediaKind?.none, title: "All"),
-                                .init(value: MediaKind?.some(.image), title: "Images", symbol: "photo"),
-                                .init(value: MediaKind?.some(.video), title: "Videos", symbol: "film")],
-                        selection: $kind)
+        let shape = RoundedRectangle(cornerRadius: 6, style: .continuous)
+        Button(action: open) {
+            Thumbnail(url: item.url, side: 360)
+                .frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity)
+                .clipped()
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("\(item.kind == .video ? "Video" : "Image"): \(item.params.prompt)")
+        .overlay(alignment: .topTrailing) {
+            if item.isFavorite {
+                Image(systemName: "star.fill").font(.system(size: 11)).foregroundStyle(Color(red: 1, green: 0.83, blue: 0.47))
+                    .frame(width: 24, height: 24).background(.black.opacity(0.7), in: Circle()).padding(8)
+                    .accessibilityLabel("Favourite")
+            }
+        }
+        .overlay(alignment: .bottomLeading) {
+            if item.kind == .video, !hovering {
+                HStack(spacing: 4) {
+                    Image(systemName: "play.fill").font(.system(size: 8))
+                    Text(verbatim: String(format: "%.1f s", item.params.seconds))
+                }
+                .font(.system(size: 11.5, weight: .semibold)).monospacedDigit().foregroundStyle(.white)
+                .padding(.horizontal, 8).frame(height: 22).background(.black.opacity(0.72), in: Capsule()).padding(8)
+            }
+        }
+        .overlay(alignment: .bottom) {
+            if hovering { hoverPanel }
+        }
+        .clipShape(shape)
+        .overlay(shape.strokeBorder(Stage.white.opacity(hovering ? 1 : 0), lineWidth: 2).allowsHitTesting(false))
+        .onHover { hovering = $0 }
+        .help(item.params.prompt)
+        .contextMenu {
+            Button(item.isFavorite ? "Remove Favourite" : "Favourite") { Gallery.shared.toggleFavorite(item) }
+            if item.kind == .image {
+                Button("Upscale…") { app.upscaleHubItem = item; app.showUpscaleHub = true }
+            }
+            Button("Make Another") { app.makeAnother(of: item) }
+            Button("Reuse Settings") { app.composer.reuse(item.params); app.section = .create }
+            Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([item.url]) }
+            Divider()
+            Button("Move to Trash", role: .destructive) { Gallery.shared.delete(item) }
+        }
+    }
+
+    private var hoverPanel: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(item.params.prompt).font(.system(size: 12.5, weight: .semibold)).foregroundStyle(.white).lineLimit(1)
+            ViewThatFits(in: .horizontal) {
+                actions(full: true)
+                actions(full: false)
+                EmptyView()
+            }
+        }
+        .padding(.horizontal, 10).padding(.bottom, 10).padding(.top, 34)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(LinearGradient(colors: [.black.opacity(0), .black.opacity(0.86)], startPoint: .top, endPoint: .bottom).allowsHitTesting(false))
+    }
+
+    private func actions(full: Bool) -> some View {
+        HStack(spacing: 2) {
+            if item.kind == .image {
+                Button { app.upscaleHubItem = item; app.showUpscaleHub = true } label: {
+                    Label("Upscale", systemImage: "arrow.up.left.and.arrow.down.right").labelStyle(.titleAndIcon)
+                }
+                .buttonStyle(PrimaryButtonStyle()).help("Enlarge this image up to 4×")
+            }
+            Group {
+                Button(item.isFavorite ? "Remove Favourite" : "Favourite", systemImage: item.isFavorite ? "star.fill" : "star") {
+                    Gallery.shared.toggleFavorite(item)
+                }
+                .help(item.isFavorite ? "Remove from favourites" : "Add to favourites")
+                if full {
+                    if ModelStore.shared.model(item.params.repo) != nil, item.params.upscaleSource == nil {
+                        Button("Make Another", systemImage: "dice") { app.makeAnother(of: item) }.help("Run this again with a new seed")
+                    }
+                    Button("Reuse Settings", systemImage: "arrow.uturn.backward") { app.composer.reuse(item.params); app.section = .create }
+                        .help("Load this prompt, seed and size back into the composer")
+                    Button("Show in Finder", systemImage: "folder") { NSWorkspace.shared.activateFileViewerSelecting([item.url]) }
+                        .help("Show in Finder")
+                }
+                Button("Move to Trash", systemImage: "trash", role: .destructive) { Gallery.shared.delete(item) }
+                    .help("Move to Trash (you can undo)")
+            }
+            .buttonStyle(IconButtonStyle(size: 28, bare: true))
+        }
+        .padding(3)
+        .stageGlass(18)
+        .fixedSize()
+    }
+}
+
+/// One gallery item opened large, with everything you can do to it.
+private struct ItemSheet: View {
+    @Environment(AppState.self) private var app
+    let item: GalleryItem
+    let close: () -> Void
+
+    var body: some View {
+        VStack(spacing: 12) {
+            MediaView(item: item)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .onTapGesture { if item.kind == .image { close(); app.lightbox = item } }
+                .help(item.kind == .image ? "Click to view larger" : "")
+            VStack(alignment: .leading, spacing: 3) {
+                Text(item.params.prompt).font(.system(size: 13, weight: .semibold)).lineLimit(2)
+                Text(metaLine).font(.system(size: 12)).foregroundStyle(Stage.sec).monospacedDigit().lineLimit(1)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            HStack {
+                ItemActions(item: item, compact: true)
+                Spacer()
+                Button("Done", action: close).buttonStyle(SoftButtonStyle(selected: true)).keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(16)
+        .frame(minWidth: 760, minHeight: 600)
+        .background(Color(red: 0.055, green: 0.059, blue: 0.082))
+        .foregroundStyle(Color.white.opacity(0.96))
+        .environment(\.colorScheme, .dark)
+    }
+
+    private var metaLine: String {
+        var parts = [item.params.modelTitle, "\(item.params.width)×\(item.params.height)"]
+        if item.kind == .video { parts.append(String(format: "%.1f s", item.params.seconds)) }
+        parts.append("seed \(item.params.seed)")
+        parts.append("took \(Format.duration(item.seconds))")
+        if item.peakMemoryGB > 0.1 { parts.append("peak \(Format.gb(item.peakMemoryGB))") }
+        return parts.joined(separator: " · ")
     }
 }
 
 // MARK: - This Mac (hardware, settings, engines)
 
-struct EnginesView: View {
+enum MacSection: String, CaseIterable, Identifiable {
+    case memory = "Memory", storage = "Storage", engines = "Engines and acceleration", chat = "Chat", huggingFace = "Hugging Face", updates = "Updates"
+    var id: String { rawValue }
+    var symbol: String {
+        switch self {
+        case .memory: return "memorychip"
+        case .storage: return "folder"
+        case .engines: return "bolt"
+        case .chat: return "bubble.left.and.bubble.right"
+        case .huggingFace: return "globe"
+        case .updates: return "arrow.up.circle"
+        }
+    }
+}
+
+/// Every setting lives here, one section at a time, chosen from the bar at the bottom.
+struct ThisMacView: View {
+    @Environment(AppState.self) private var app
     @State private var engines = EngineManager.shared
+
+    var body: some View {
+        @Bindable var app = app
+        let sys = SystemInfo.current
+        VStack(spacing: 0) {
+            ScrollView {
+                VStack(spacing: 30) {
+                    HStack(spacing: 9) {
+                        Image(systemName: "cpu").font(.system(size: 14, weight: .semibold))
+                        Text("\(Text(sys.chip).fontWeight(.bold).foregroundStyle(Color.white.opacity(0.96))) · \(Format.gb(sys.totalGB)) unified memory · \(sys.performanceCores) performance + \(sys.efficiencyCores) efficiency cores · macOS \(sys.osVersion)")
+                            .foregroundStyle(Stage.sec)
+                            .font(.system(size: 13)).multilineTextAlignment(.center)
+                    }
+                    Group {
+                        switch app.macSection {
+                        case .memory: MemorySection()
+                        case .storage: StorageSection()
+                        case .engines: EnginesSection()
+                        case .chat: ChatSettingsSection()
+                        case .huggingFace: AccountSection()
+                        case .updates: UpdateSection()
+                        }
+                    }
+                }
+                .padding(.horizontal, 24).padding(.top, 22).padding(.bottom, 20)
+                .frame(maxWidth: 1028)
+                .frame(maxWidth: .infinity)
+            }
+            .scrollIndicators(.never)
+            FloatingBar(maxWidth: 900) {
+                FlowLayout(spacing: 4, lineSpacing: 6) {
+                    ForEach(MacSection.allCases) { section in
+                        let selected = app.macSection == section
+                        Button { app.macSection = section } label: {
+                            Label(section.rawValue, systemImage: section.symbol)
+                        }
+                        .buttonStyle(MacSectionButtonStyle(selected: selected))
+                        .accessibilityAddTraits(selected ? .isSelected : [])
+                    }
+                }
+                .frame(maxWidth: .infinity)
+            }
+        }
+        .task { await engines.refresh() }
+    }
+}
+
+private struct MacSectionButtonStyle: ButtonStyle {
+    let selected: Bool
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .font(.system(size: 13, weight: selected ? .bold : .medium)).lineLimit(1).fixedSize()
+            .foregroundStyle(selected ? Stage.ink : Stage.sec)
+            .padding(.horizontal, 12).frame(height: 32)
+            .background(Capsule().fill(selected ? Stage.white : Color.white.opacity(configuration.isPressed ? 0.14 : 0)))
+            .contentShape(Capsule())
+    }
+}
+
+/// A big centred heading for a This Mac section.
+private struct SectionHero: View {
+    let title: String
+    let subtitle: String
+    var body: some View {
+        VStack(spacing: 6) {
+            Text(title).font(.system(size: 34, weight: .bold))
+            Text(subtitle).font(.system(size: 13)).foregroundStyle(Stage.sec).multilineTextAlignment(.center).frame(maxWidth: 620)
+        }
+    }
+}
+
+/// A switch in its own glass card.
+private struct SwitchCard: View {
+    let title: String
+    let subtitle: String
+    @Binding var isOn: Bool
+    var body: some View {
+        SwitchRow(title: title, subtitle: subtitle, isOn: $isOn)
+            .font(.system(size: 13.5, weight: .semibold))
+            .stageCard(padding: 16)
+    }
+}
+
+private struct StatStrip: View {
+    let stats: [(title: String, value: String, note: String)]
+    var body: some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(alignment: .top, spacing: 0) {
+                ForEach(Array(stats.enumerated()), id: \.offset) { index, stat in
+                    cell(stat)
+                        .padding(.horizontal, 22)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .overlay(alignment: .leading) { if index > 0 { Rectangle().fill(Stage.line).frame(width: 1) } }
+                }
+            }
+            LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], alignment: .leading, spacing: 14) {
+                ForEach(Array(stats.enumerated()), id: \.offset) { _, stat in cell(stat).padding(.horizontal, 22) }
+            }
+        }
+        .padding(.vertical, 16)
+        .overlay(alignment: .top) { Rectangle().fill(Stage.line).frame(height: 1) }
+        .overlay(alignment: .bottom) { Rectangle().fill(Stage.line).frame(height: 1) }
+    }
+
+    private func cell(_ stat: (title: String, value: String, note: String)) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(stat.title).font(.system(size: 12.5)).foregroundStyle(Stage.sec)
+            Text(stat.value).font(.system(size: 24, weight: .bold)).monospacedDigit().lineLimit(1).minimumScaleFactor(0.7)
+            Text(stat.note).font(.system(size: 12)).foregroundStyle(Stage.sec).lineLimit(2).fixedSize(horizontal: false, vertical: true)
+        }
+        .accessibilityElement(children: .combine)
+    }
+}
+
+private struct MemorySection: View {
     @State private var settings = AppSettings.shared
     @State private var monitor = MemoryMonitor.shared
 
     var body: some View {
-        let sys = SystemInfo.current
+        @Bindable var settings = settings
+        let total = SystemInfo.current.totalGB
+        let recommended = MemoryPlanner.recommendedBudgetGB()
+        let current = MemoryPlanner.budgetGB(override: settings.memoryLimitGB)
+        let raised = current > recommended + 0.25
+        let lower = min(4, total / 2)
         let limits = MemoryPlanner.limits(unlocked: settings.unlockLimits)
-        ScrollView {
-            VStack(alignment: .leading, spacing: 20) {
-                Card {
-                    VStack(alignment: .leading, spacing: 12) {
-                        HStack(spacing: 12) {
-                            Image(systemName: "cpu").font(.system(size: 30)).mirageGradient()
-                            VStack(alignment: .leading, spacing: 1) {
-                                Text(sys.chip).font(.title3.weight(.semibold))
-                                Text("\(Format.gb(sys.totalGB)) unified memory · \(sys.performanceCores) performance + \(sys.efficiencyCores) efficiency cores · macOS \(sys.osVersion)")
-                                    .font(.callout).foregroundStyle(.secondary)
-                            }
-                        }
-                        Divider()
-                        Grid(alignment: .leading, horizontalSpacing: 18, verticalSpacing: 8) {
-                            row("Usable by a model", "\(Format.gb(MemoryPlanner.budgetGB(override: settings.memoryLimitGB))) of \(Format.gb(sys.totalGB))",
-                                settings.memoryLimitGB == 0 ? "Recommended. Change it under Memory below." : "Your own limit. Recommended is \(Format.gb(MemoryPlanner.recommendedBudgetGB())).")
-                            row("Free right now", Format.gb(monitor.availableGB),
-                                monitor.swapGB > 0.5 ? "Swap in use: \(Format.gb(monitor.swapGB)). Closing apps will speed up generation." : "Memory pressure: \(monitor.pressure.label.lowercased()).")
-                            row("Largest image", "\(limits.maxImageSide(multiple: 16)) px on the long side", "About \(String(format: "%.1f", Double(limits.maxImagePixels) / 1_000_000)) megapixels.")
-                            row("Longest video", "\(limits.maxFrames) frames", "Up to \(String(format: "%.0f", Double(limits.maxVideoPixels) / 1000))k pixels per frame.")
-                        }
+        VStack(spacing: 30) {
+            VStack(spacing: 4) {
+                Text("Memory a model may use").font(.system(size: 13.5, weight: .semibold)).foregroundStyle(Stage.sec)
+                HStack(alignment: .firstTextBaseline, spacing: 12) {
+                    Text(String(format: current == current.rounded() ? "%.0f" : "%.1f", current))
+                        .font(.system(size: 76, weight: .bold)).monospacedDigit().tracking(-2)
+                    Text("GB of \(String(format: "%.0f", total))").font(.system(size: 26, weight: .semibold)).foregroundStyle(Stage.sec)
+                }
+                .accessibilityElement(children: .combine)
+                HStack(alignment: .top, spacing: 8) {
+                    if settings.memoryLimitGB == 0 || abs(current - recommended) < 0.25 {
+                        Pill(text: "Recommended", symbol: "checkmark", color: Stage.green)
+                        Text("The rest of the \(Format.gb(total)) is kept for macOS and your other apps. Drag right to allow more.")
+                    } else if raised {
+                        Pill(text: "Above recommended", symbol: "exclamationmark.triangle.fill", color: Stage.amber)
+                        Text("Above the recommended \(Format.gb(recommended)) (the mark on the track). Bigger models and sizes are allowed, but macOS may swap to disk and slow down, and other apps may be pushed out of memory.")
+                    } else {
+                        Pill(text: "Below recommended", color: Stage.sec)
+                        Text("Below the recommended \(Format.gb(recommended)): leaves more room for your other apps.")
+                    }
+                    if settings.memoryLimitGB != 0 {
+                        Button("Reset") { settings.memoryLimitGB = 0 }.buttonStyle(.softSmall)
+                            .help("Go back to the recommended amount")
                     }
                 }
-                .appearStagger(0)
-
-                section("Updates", index: 1) { UpdateCard() }
-                section("Storage", index: 1) { StorageCard() }
-                section("Memory", index: 2) { MemoryCard() }
-                section("Chat", index: 3) {
-                    Card {
-                        VStack(alignment: .leading, spacing: 8) {
-                            SwitchRow(title: "Allow models to run their own code",
-                                      subtitle: "Some chat models ship a program that runs on your Mac when the model loads. Off, Mirage refuses them.",
-                                      isOn: $settings.allowCustomCode)
-                            if settings.allowCustomCode {
-                                Label("That code runs with your account's full access to your files, and nobody at Mirage or Hugging Face has reviewed it. Only load such models from authors you trust. They are marked “Runs its own code” in the list.",
-                                      systemImage: "exclamationmark.triangle.fill")
-                                    .font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
-                                    .transition(.opacity.combined(with: .move(edge: .top)))
-                            }
-                        }
-                        .animation(.snappy(duration: 0.25), value: settings.allowCustomCode)
-                    }
-                }
-                section("Hugging Face", index: 3) { AccountCard() }
-
-                section("Acceleration", index: 4) {
-                    Card {
-                        VStack(alignment: .leading, spacing: 10) {
-                            accelerator("GPU and its neural accelerators", sys.gpuName, used: true,
-                                        "All model math runs here through MLX and Metal. This is the fastest path for image and video models.")
-                            accelerator("CPU", "\(sys.performanceCores + sys.efficiencyCores) cores with Accelerate", used: true,
-                                        "Handles loading, tokenising and encoding the finished file.")
-                            accelerator("Neural Engine", "Core ML only", used: false,
-                                        "Apple exposes it only to Core ML models. MLX models cannot use it, and models this large do not fit its limits.")
-                            if !engines.mlxVersion.isEmpty {
-                                Text("MLX \(engines.mlxVersion)").font(.caption).foregroundStyle(.tertiary)
-                            }
-                        }
-                    }
-                }
-
-                VStack(alignment: .leading, spacing: 8) {
-                    SectionLabel("Engines")
-                    Text("Each engine lives in its own private Python environment inside Mirage's folder. They are installed automatically when a model needs them.")
-                        .font(.callout).foregroundStyle(.secondary)
-                    ForEach(Array(EngineSpec.all.enumerated()), id: \.element.id) { index, spec in
-                        EngineCard(spec: spec).appearStagger(index + 5)
-                    }
-                }
+                .font(.system(size: 12.5)).foregroundStyle(Stage.sec)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: 760)
+                .padding(.top, 2)
             }
-            .padding(18)
-            .frame(maxWidth: 860, alignment: .leading)
-            .frame(maxWidth: .infinity)
-        }
-        .navigationTitle("Mirage")
-        .task { await engines.refresh() }
-    }
-
-    private func section<Content: View>(_ title: String, index: Int, @ViewBuilder content: () -> Content) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            SectionLabel(title)
-            content()
-        }
-        .appearStagger(index)
-    }
-
-    private func row(_ title: String, _ value: String, _ note: String) -> some View {
-        GridRow {
-            Text(title).foregroundStyle(.secondary)
-            Text(value).fontWeight(.medium).monospacedDigit()
-            Text(note).font(.caption).foregroundStyle(.tertiary)
-        }
-    }
-
-    private func accelerator(_ name: String, _ detail: String, used: Bool, _ note: String) -> some View {
-        HStack(alignment: .top, spacing: 10) {
-            Image(systemName: used ? "bolt.circle.fill" : "minus.circle")
-                .foregroundStyle(used ? AnyShapeStyle(.green) : AnyShapeStyle(.tertiary)).font(.title3)
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 6) {
-                    Text(name).fontWeight(.medium)
-                    Text(detail).foregroundStyle(.secondary)
-                    Tag(text: used ? "In use" : "Not used")
+            VStack(spacing: 6) {
+                MirageSlider(value: Binding(get: { current }, set: { settings.memoryLimitGB = ($0 * 2).rounded() / 2 }),
+                             range: lower...total, step: 0.5, marker: recommended,
+                             tint: AnyShapeStyle(raised ? Stage.amber : Stage.white), large: true, label: "Memory a model may use, in gigabytes")
+                HStack {
+                    ForEach(0..<5) { i in
+                        let v = lower + (total - lower) * Double(i) / 4
+                        Text("\(String(format: v == v.rounded() ? "%.0f" : "%.1f", v)) GB")
+                        if i < 4 { Spacer(minLength: 0) }
+                    }
                 }
-                Text(note).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                .font(.system(size: 12)).foregroundStyle(Stage.sec).monospacedDigit()
+                .accessibilityHidden(true)
             }
+            .padding(.horizontal, 10)
+            StatStrip(stats: [
+                ("Free right now", Format.gb(monitor.availableGB), "Memory pressure \(monitor.pressure.label.lowercased())"),
+                ("Swap in use", Format.gb(monitor.swapGB), monitor.swapGB > 0.5 ? "Closing apps will speed up generation" : "Nothing swapped"),
+                ("Largest image", "\(limits.maxImageSide(multiple: 16)) px", "About \(String(format: "%.1f", Double(limits.maxImagePixels) / 1_000_000)) megapixels"),
+                ("Longest video", "\(limits.maxFrames) frames", "Up to \(String(format: "%.0f", Double(limits.maxVideoPixels) / 1000))k pixels per frame"),
+            ])
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 280), spacing: 14, alignment: .top)], spacing: 12) { switches }
         }
+    }
+
+    @ViewBuilder private var switches: some View {
+        @Bindable var settings = settings
+        SwitchCard(title: "Adjust settings to fit this Mac's memory",
+                   subtitle: "Picks low-memory modes, tiled decoding and cache limits for each generation, and caps size and length.",
+                   isOn: $settings.autoMemory)
+        SwitchCard(title: "Stop a generation when memory becomes critical",
+                   subtitle: "Protects the rest of your Mac if a model outgrows its memory.", isOn: $settings.stopOnCritical)
+        SwitchCard(title: "Allow sizes and lengths beyond the recommended caps",
+                   subtitle: "Bigger images and longer clips than the caps above.", isOn: $settings.unlockLimits)
     }
 }
 
-/// Current version, update check and install.
-struct UpdateCard: View {
-    @State private var updater = Updater.shared
+/// The memory limit slider and the size-limit switch, compact, for the memory popover on Create.
+struct MemoryLimitControls: View {
     @State private var settings = AppSettings.shared
 
     var body: some View {
         @Bindable var settings = settings
-        Card {
-            VStack(alignment: .leading, spacing: 10) {
-                HStack(spacing: 12) {
-                    Image(systemName: "arrow.down.app").font(.title3).frame(width: 34, height: 34).mirageGradient()
-                        .background(.primary.opacity(0.08), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Mirage \(updater.currentVersion)").fontWeight(.medium)
-                        Text(statusText).font(.caption).foregroundStyle(isFailed ? AnyShapeStyle(.orange) : AnyShapeStyle(.secondary))
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                    Spacer()
-                    switch updater.state {
-                    case .checking, .installing:
-                        ProgressView().controlSize(.small)
-                    case .downloading(let fraction):
-                        ProgressView(value: fraction).frame(width: 110)
-                    case .available(let update):
-                        Button("Release Notes") { NSWorkspace.shared.open(update.pageURL) }.buttonStyle(.soft)
-                        Button("Update to \(update.version)") { Task { await updater.install(update) } }.buttonStyle(.miragePrimary)
-                    default:
-                        Button("Check for Updates") { Task { await updater.check() } }.buttonStyle(.soft)
+        let total = SystemInfo.current.totalGB
+        let recommended = MemoryPlanner.recommendedBudgetGB()
+        let current = MemoryPlanner.budgetGB(override: settings.memoryLimitGB)
+        let raised = current > recommended + 0.25
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("Memory a model may use").font(.system(size: 13))
+                Spacer()
+                Text(settings.memoryLimitGB == 0 ? "Recommended · \(Format.gb(recommended))" : "\(Format.gb(current)) of \(Format.gb(total))")
+                    .font(.system(size: 12)).foregroundStyle(raised ? Stage.amber : Stage.sec).monospacedDigit()
+            }
+            MirageSlider(value: Binding(get: { current }, set: { settings.memoryLimitGB = ($0 * 2).rounded() / 2 }),
+                         range: min(4, total / 2)...total, step: 0.5, marker: recommended,
+                         tint: AnyShapeStyle(raised ? Stage.amber : Stage.white), label: "Memory a model may use, in gigabytes")
+            HStack(alignment: .top) {
+                Group {
+                    if raised {
+                        Label("Above the recommended \(Format.gb(recommended)) (the mark on the track). macOS may swap to disk and slow down.",
+                              systemImage: "exclamationmark.triangle.fill").foregroundStyle(Stage.amber)
+                    } else if current < recommended - 0.25 {
+                        Text("Below the recommended \(Format.gb(recommended)): leaves more room for your other apps.").foregroundStyle(Stage.sec)
+                    } else {
+                        Text("The rest of the \(Format.gb(total)) is kept for macOS and your other apps. Drag right to allow more.").foregroundStyle(Stage.sec)
                     }
                 }
-                Divider()
-                SwitchRow(title: "Check for updates automatically",
-                          subtitle: "Looks at Mirage's GitHub releases when the app opens, at most twice a day. Nothing is installed without you pressing Update.",
-                          isOn: $settings.autoCheckUpdates)
+                .font(.system(size: 12)).fixedSize(horizontal: false, vertical: true)
+                Spacer()
+                if settings.memoryLimitGB != 0 {
+                    Button("Reset") { settings.memoryLimitGB = 0 }.buttonStyle(.softSmall)
+                }
             }
-        }
-        .animation(.snappy(duration: 0.25), value: updater.state)
-    }
-
-    private var isFailed: Bool { if case .failed = updater.state { return true }; return false }
-
-    private var statusText: String {
-        switch updater.state {
-        case .idle:
-            return updater.lastChecked.map { "Last checked \(relativeDate($0))." } ?? "Not checked yet."
-        case .checking: return "Checking GitHub…"
-        case .upToDate: return "You have the latest version."
-        case .available(let u): return "Version \(u.version) is available (\(Format.bytes(u.size)))."
-        case .downloading(let f): return "Downloading… \(Int(f * 100))%"
-        case .installing: return "Installing. Mirage will reopen in a moment."
-        case .failed(let message): return message
+            SwitchRow(title: "Allow sizes and lengths beyond the recommended caps", isOn: $settings.unlockLimits).font(.system(size: 13))
         }
     }
 }
 
+// MARK: Storage
+
 /// Where models, images and videos are kept.
-struct StorageCard: View {
+private struct StorageSection: View {
     @State private var settings = AppSettings.shared
     @State private var store = ModelStore.shared
     @State private var downloads = DownloadManager.shared
@@ -325,38 +539,34 @@ struct StorageCard: View {
     private var modelsBusy: Bool { store.relocating || downloads.activeCount > 0 || queue.current != nil }
 
     var body: some View {
-        Card {
-            VStack(alignment: .leading, spacing: 14) {
-                FolderRow(title: "Models", symbol: "shippingbox", path: Paths.hfHub.path,
-                          note: modelsNote, busy: store.relocating) {
+        VStack(spacing: 26) {
+            SectionHero(title: "Storage", subtitle: "New generations go to these folders. Files you already made stay where they are and still appear in the Gallery.")
+            VStack(spacing: 12) {
+                FolderCard(title: "Models", symbol: "shippingbox", path: Paths.hfHub.path, note: modelsNote, busy: store.relocating,
+                           disabled: modelsBusy && !store.relocating) {
                     guard let url = pickFolder(startingAt: Paths.hfHub) else { return }
                     if store.models.isEmpty { move(to: url, moveExisting: false) } else { pendingModelsFolder = url }
-                }
-                .disabled(modelsBusy && !store.relocating)
-                if !settings.modelsPath.isEmpty && !modelsBusy {
-                    Button("Use the standard Hugging Face folder again") {
-                        if store.models.isEmpty { move(to: Paths.defaultHFHub, moveExisting: false) } else { pendingModelsFolder = Paths.defaultHFHub }
+                } extra: {
+                    if !settings.modelsPath.isEmpty && !modelsBusy {
+                        Button("Use the standard Hugging Face folder again") {
+                            if store.models.isEmpty { move(to: Paths.defaultHFHub, moveExisting: false) } else { pendingModelsFolder = Paths.defaultHFHub }
+                        }
+                        .buttonStyle(.softSmall)
                     }
-                    .buttonStyle(.softSmall).padding(.leading, 46)
+                    if let problem {
+                        Label(problem, systemImage: "exclamationmark.triangle.fill").font(.system(size: 12)).foregroundStyle(Stage.amber)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                 }
-                if let problem {
-                    Label(problem, systemImage: "exclamationmark.triangle.fill").font(.caption).foregroundStyle(.orange)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                Divider()
-                FolderRow(title: "Images", symbol: "photo.on.rectangle", path: settings.imagePath) {
+                FolderCard(title: "Images", symbol: "photo.on.rectangle", path: settings.imagePath) {
                     if let url = pickFolder(startingAt: URL(fileURLWithPath: settings.imagePath)) { settings.imagePath = url.path }
-                }
-                Divider()
-                FolderRow(title: "Videos", symbol: "film.stack", path: settings.videoPath) {
+                } extra: { EmptyView() }
+                FolderCard(title: "Videos", symbol: "film.stack", path: settings.videoPath) {
                     if let url = pickFolder(startingAt: URL(fileURLWithPath: settings.videoPath)) { settings.videoPath = url.path }
-                }
-                Text("New generations go to these folders. Files you already made stay where they are and still appear in the Gallery.")
-                    .font(.caption).foregroundStyle(.tertiary)
+                } extra: { EmptyView() }
             }
+            .frame(maxWidth: 760)
         }
-        .animation(.snappy(duration: 0.3), value: store.relocating)
-        .animation(.snappy(duration: 0.3), value: settings.modelsPath)
         .confirmationDialog("Move your models to the new folder?",
                             isPresented: Binding(get: { pendingModelsFolder != nil }, set: { if !$0 { pendingModelsFolder = nil } })) {
             Button("Move \(store.models.count) Model\(store.models.count == 1 ? "" : "s")") {
@@ -396,75 +606,180 @@ struct StorageCard: View {
     }
 }
 
-struct MemoryCard: View {
-    @State private var settings = AppSettings.shared
+/// One folder setting: where something is kept, with buttons to change or reveal it.
+private struct FolderCard<Extra: View>: View {
+    let title: String
+    let symbol: String
+    let path: String
+    var note: String? = nil
+    var busy = false
+    var disabled = false
+    let choose: () -> Void
+    @ViewBuilder var extra: Extra
+
     var body: some View {
-        @Bindable var settings = settings
-        Card {
-            VStack(alignment: .leading, spacing: 12) {
-                SwitchRow(title: "Adjust settings to fit this Mac's memory",
-                          subtitle: "Picks low-memory modes, tiled decoding and cache limits for each generation, and caps size and length.",
-                          isOn: $settings.autoMemory)
-                Divider()
-                MemoryLimitControls()
-                Divider()
-                SwitchRow(title: "Stop a generation when memory becomes critical",
-                          subtitle: "Protects the rest of your Mac if a model outgrows its memory.", isOn: $settings.stopOnCritical)
-                Divider()
-                SwitchRow(title: "Moving backdrop",
-                          subtitle: "Pauses on its own while a model is working or the window is in the background. Turn it off to use the least possible power.",
-                          isOn: $settings.animatedBackdrop)
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 14) {
+                Image(systemName: symbol).font(.system(size: 17)).foregroundStyle(Stage.sec).frame(width: 38, height: 38)
+                    .background(Stage.soft, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title).font(.system(size: 14, weight: .bold))
+                    Text((path as NSString).abbreviatingWithTildeInPath).font(.system(size: 12.5, design: .monospaced))
+                        .lineLimit(1).truncationMode(.middle).textSelection(.enabled)
+                    Text(note ?? freeSpaceText).font(.system(size: 12)).foregroundStyle(Stage.sec).fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer(minLength: 8)
+                if busy { ProgressView().controlSize(.small) }
+                Button("Show in Finder", systemImage: "folder") {
+                    try? FileManager.default.createDirectory(atPath: path, withIntermediateDirectories: true)
+                    NSWorkspace.shared.open(URL(fileURLWithPath: path))
+                }
+                .buttonStyle(IconButtonStyle(size: 30)).help("Show in Finder")
+                Button("Change…", action: choose).buttonStyle(.soft).disabled(busy || disabled)
+                    .accessibilityLabel("Change the \(title) folder")
             }
+            extra
         }
+        .stageCard(padding: 16)
+    }
+
+    private var freeSpaceText: String {
+        var url = URL(fileURLWithPath: path)
+        while !FileManager.default.fileExists(atPath: url.path) && url.path != "/" { url.deleteLastPathComponent() }
+        guard let free = try? url.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]).volumeAvailableCapacityForImportantUsage else { return "" }
+        return "\(Format.bytes(free)) free on this disk"
     }
 }
 
-/// The memory limit slider and the size-limit switch. Used on This Mac and from the memory card on Create.
-struct MemoryLimitControls: View {
-    @State private var settings = AppSettings.shared
+// MARK: Engines and acceleration
+
+private struct EnginesSection: View {
+    @State private var engines = EngineManager.shared
 
     var body: some View {
-        @Bindable var settings = settings
-        let total = SystemInfo.current.totalGB
-        let recommended = MemoryPlanner.recommendedBudgetGB()
-        let current = MemoryPlanner.budgetGB(override: settings.memoryLimitGB)
-        let raised = current > recommended + 0.25
-        VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                Text("Memory a model may use")
-                Spacer()
-                Text(settings.memoryLimitGB == 0 ? "Recommended · \(Format.gb(recommended))" : "\(Format.gb(current)) of \(Format.gb(total))")
-                    .foregroundStyle(raised ? AnyShapeStyle(.orange) : AnyShapeStyle(.secondary)).monospacedDigit().contentTransition(.numericText())
+        let sys = SystemInfo.current
+        VStack(spacing: 26) {
+            SectionHero(title: "Engines and acceleration",
+                        subtitle: "Each engine lives in its own private Python environment inside Mirage's folder. They are installed automatically when a model needs them.")
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 400), spacing: 14, alignment: .top)], spacing: 14) {
+                ForEach(EngineSpec.all, id: \.id) { spec in EngineCard(spec: spec) }
             }
-            MirageSlider(value: Binding(get: { current }, set: { settings.memoryLimitGB = ($0 * 2).rounded() / 2 }),
-                         range: min(4, total / 2)...total, step: 0.5, marker: recommended,
-                         tint: raised ? AnyShapeStyle(LinearGradient(colors: [Brand.violet, .orange], startPoint: .leading, endPoint: .trailing))
-                                      : AnyShapeStyle(Brand.gradient))
-            HStack(alignment: .top) {
-                Group {
-                    if raised {
-                        Label("Above the recommended \(Format.gb(recommended)) (the mark on the track). Bigger models and sizes are allowed, but macOS may swap to disk and slow down, and other apps may be pushed out of memory.",
-                              systemImage: "exclamationmark.triangle.fill").foregroundStyle(.orange)
-                    } else if current < recommended - 0.25 {
-                        Text("Below the recommended \(Format.gb(recommended)): leaves more room for your other apps.").foregroundStyle(.secondary)
-                    } else {
-                        Text("The rest of the \(Format.gb(total)) is kept for macOS and your other apps. Drag right to allow more.").foregroundStyle(.secondary)
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(alignment: .firstTextBaseline) {
+                    Text("Acceleration").font(.system(size: 17, weight: .bold))
+                    if !engines.mlxVersion.isEmpty {
+                        Text("MLX \(engines.mlxVersion)").font(.system(size: 12.5)).foregroundStyle(Stage.sec)
                     }
                 }
-                .font(.caption).fixedSize(horizontal: false, vertical: true)
-                Spacer()
-                if settings.memoryLimitGB != 0 {
-                    Button("Reset") { withAnimation { settings.memoryLimitGB = 0 } }.buttonStyle(.softSmall)
-                        .transition(.scale.combined(with: .opacity))
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 290), spacing: 14, alignment: .top)], spacing: 14) {
+                    accelerator("GPU and its neural accelerators", sys.gpuName, used: true,
+                                "All model math runs here through MLX and Metal. This is the fastest path for image and video models.")
+                    accelerator("CPU", "\(sys.performanceCores + sys.efficiencyCores) cores with Accelerate", used: true,
+                                "Handles loading, tokenising and encoding the finished file.")
+                    accelerator("Neural Engine", "Core ML only", used: false,
+                                "Apple exposes it only to Core ML models. MLX models cannot use it, and models this large do not fit its limits.")
                 }
             }
-            SwitchRow(title: "Allow sizes and lengths beyond the recommended caps", isOn: $settings.unlockLimits)
         }
-        .animation(.snappy(duration: 0.25), value: settings.memoryLimitGB)
+    }
+
+    private func accelerator(_ name: String, _ detail: String, used: Bool, _ note: String) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .top) {
+                Text(name).font(.system(size: 14, weight: .bold)).fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 6)
+                Pill(text: used ? "In use" : "Not used", symbol: used ? "bolt.fill" : nil, color: used ? Stage.green : Stage.sec)
+            }
+            Text(detail).font(.system(size: 12.5, weight: .medium))
+            Text(note).font(.system(size: 12)).foregroundStyle(Stage.sec).fixedSize(horizontal: false, vertical: true)
+        }
+        .stageCard(padding: 16)
     }
 }
 
-struct AccountCard: View {
+struct EngineCard: View {
+    let spec: EngineSpec
+    @State private var engines = EngineManager.shared
+    @State private var showLog = false
+    @State private var confirmRemove = false
+
+    var body: some View {
+        let state = engines.state(spec.id)
+        VStack(alignment: .leading, spacing: 9) {
+            HStack(alignment: .top, spacing: 8) {
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(spacing: 8) {
+                        Text(spec.title).font(.system(size: 14, weight: .bold, design: .monospaced))
+                        statusTag(state)
+                    }
+                    Text(spec.summary).font(.system(size: 12.5)).foregroundStyle(Stage.sec).fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer(minLength: 6)
+                switch state {
+                case .notInstalled, .failed:
+                    Button("Install") { Task { await engines.ensureInstalled(spec.id) } }.buttonStyle(.soft)
+                        .accessibilityLabel("Install \(spec.title)")
+                case .installing:
+                    ProgressView().controlSize(.small)
+                case .installed:
+                    Button("Update") { Task { await engines.update(spec.id) } }.buttonStyle(.softSmall)
+                        .help("Check for a newer version of this engine")
+                    Button("Remove", systemImage: "trash", role: .destructive) { confirmRemove = true }
+                        .buttonStyle(IconButtonStyle(size: 26)).help("Remove this engine")
+                }
+            }
+            if case .failed(let message) = state {
+                Text(message).font(.system(size: 12)).foregroundStyle(Stage.red).fixedSize(horizontal: false, vertical: true)
+            }
+            if let log = engines.logs[spec.id], !log.isEmpty {
+                Button(showLog ? "Hide install log" : "Show install log") { showLog.toggle() }
+                    .buttonStyle(.softSmall)
+                if showLog || state.isBusy { LogView(text: String(log.suffix(4000))).frame(height: 130) }
+            }
+        }
+        .stageCard(padding: 16)
+        .confirmationDialog("Remove the \(spec.title) engine?", isPresented: $confirmRemove) {
+            Button("Remove", role: .destructive) { engines.uninstall(spec.id) }
+        } message: { Text("Your models stay on disk. The engine is reinstalled the next time it is needed.") }
+    }
+
+    @ViewBuilder
+    private func statusTag(_ state: EngineState) -> some View {
+        switch state {
+        case .installed(let v): Pill(text: "v\(v)", symbol: "checkmark", color: Stage.green)
+        case .installing(let step): Pill(text: step, color: Stage.sec)
+        case .notInstalled: Pill(text: "Not installed", color: Stage.sec)
+        case .failed: Pill(text: "Failed", symbol: "exclamationmark.triangle.fill", color: Stage.red)
+        }
+    }
+}
+
+// MARK: Chat, Hugging Face, Updates
+
+private struct ChatSettingsSection: View {
+    @State private var settings = AppSettings.shared
+    var body: some View {
+        @Bindable var settings = settings
+        VStack(spacing: 26) {
+            SectionHero(title: "Chat", subtitle: "Chat is for unlocked models that run entirely on this Mac. Creativity, reply length, sampling and instructions are set from the Chat tab's bar.")
+            VStack(alignment: .leading, spacing: 12) {
+                SwitchRow(title: "Allow models to run their own code",
+                          subtitle: "Some chat models ship a program that runs on your Mac when the model loads. Off, Mirage refuses them.",
+                          isOn: $settings.allowCustomCode)
+                    .font(.system(size: 13.5, weight: .semibold))
+                if settings.allowCustomCode {
+                    Label("That code runs with your account's full access to your files, and nobody at Mirage or Hugging Face has reviewed it. Only load such models from authors you trust. They are marked “Runs its own code” in the list.",
+                          systemImage: "exclamationmark.triangle.fill")
+                        .font(.system(size: 12)).foregroundStyle(Stage.amber).fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .stageCard(padding: 18)
+            .frame(maxWidth: 680)
+        }
+    }
+}
+
+private struct AccountSection: View {
     @State private var token = ""
     @State private var status: String?
     @State private var ok = false
@@ -472,16 +787,24 @@ struct AccountCard: View {
     @State private var hasToken = TokenStore.load() != nil
 
     var body: some View {
-        Card {
-            VStack(alignment: .leading, spacing: 10) {
+        VStack(spacing: 26) {
+            SectionHero(title: "Hugging Face",
+                        subtitle: "Only needed for gated models such as LTX-2.5. A read-only token is enough. It is kept in a file only your Mac account can read and is sent only to huggingface.co.")
+            VStack(alignment: .leading, spacing: 12) {
+                Text("Access token").font(.system(size: 13.5, weight: .semibold))
                 HStack(spacing: 10) {
-                    SecureField("Access token", text: $token, prompt: Text(hasToken ? "A token is saved" : "hf_…"))
-                        .textFieldStyle(.plain)
-                        .padding(.horizontal, 12).padding(.vertical, 7)
-                        .background(.primary.opacity(0.07), in: Capsule())
-                        .onSubmit { Task { await save() } }
+                    HStack(spacing: 8) {
+                        Image(systemName: "key").foregroundStyle(Stage.sec)
+                        SecureField("", text: $token, prompt: Text(hasToken ? "A token is saved" : "hf_…").foregroundStyle(Stage.dim))
+                            .textFieldStyle(.plain).font(.system(size: 13, design: .monospaced))
+                            .onSubmit { Task { await save() } }
+                            .accessibilityLabel("Access token")
+                    }
+                    .padding(.horizontal, 12).frame(height: 34)
+                    .background(Stage.well, in: Capsule())
+                    .overlay(Capsule().strokeBorder(Color.white.opacity(0.10), lineWidth: 1))
                     Button("Save and Verify") { Task { await save() } }
-                        .buttonStyle(.miragePrimary).disabled(token.isEmpty || busy)
+                        .buttonStyle(.stagePrimary).disabled(token.isEmpty || busy)
                     if hasToken {
                         Button("Remove", role: .destructive) {
                             TokenStore.delete(); hasToken = false; status = "Token removed."; ok = false
@@ -490,18 +813,15 @@ struct AccountCard: View {
                     }
                 }
                 if let status {
-                    Label(status, systemImage: ok ? "checkmark.circle.fill" : "info.circle").font(.caption)
-                        .foregroundStyle(ok ? .green : .secondary)
-                        .transition(.opacity.combined(with: .move(edge: .top)))
+                    Label(status, systemImage: ok ? "checkmark.circle.fill" : "info.circle").font(.system(size: 12))
+                        .foregroundStyle(ok ? Stage.green : Stage.sec)
                 }
-                HStack {
-                    Text("Only needed for gated models such as LTX-2.5. A read-only token is enough. It is kept in a file only your Mac account can read and is sent only to huggingface.co.")
-                        .font(.caption).foregroundStyle(.tertiary).fixedSize(horizontal: false, vertical: true)
-                    Spacer()
-                    Link("Create a token", destination: URL(string: "https://huggingface.co/settings/tokens")!).font(.caption)
+                Link(destination: URL(string: "https://huggingface.co/settings/tokens")!) {
+                    Label("Create a token", systemImage: "arrow.up.right").font(.system(size: 12.5, weight: .semibold)).foregroundStyle(Stage.violet)
                 }
             }
-            .animation(.snappy(duration: 0.25), value: status)
+            .stageCard(padding: 18)
+            .frame(maxWidth: 680)
         }
         .task { if hasToken { await verify() } }
     }
@@ -526,60 +846,52 @@ struct AccountCard: View {
     }
 }
 
-struct EngineCard: View {
-    let spec: EngineSpec
-    @State private var engines = EngineManager.shared
-    @State private var showLog = false
-    @State private var confirmRemove = false
+/// Current version, update check and install.
+private struct UpdateSection: View {
+    @State private var updater = Updater.shared
+    @State private var settings = AppSettings.shared
 
     var body: some View {
-        let state = engines.state(spec.id)
-        Card {
-            VStack(alignment: .leading, spacing: 8) {
-                HStack(alignment: .top) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        HStack(spacing: 8) {
-                            Text(spec.title).font(.headline)
-                            statusTag(state)
-                        }
-                        Text(spec.summary).font(.callout).foregroundStyle(.secondary)
-                    }
-                    Spacer()
-                    switch state {
-                    case .notInstalled, .failed:
-                        Button("Install") { Task { await engines.ensureInstalled(spec.id) } }.buttonStyle(.miragePrimary)
-                    case .installing:
-                        ProgressView().controlSize(.small)
-                    case .installed:
-                        Button("Update") { Task { await engines.update(spec.id) } }.buttonStyle(.softSmall)
-                            .help("Check for a newer version of this engine")
-                        Button("Remove", systemImage: "trash", role: .destructive) { confirmRemove = true }
-                            .buttonStyle(IconButtonStyle(size: 26)).help("Remove this engine")
-                    }
-                }
-                if case .failed(let message) = state {
-                    Text(message).font(.caption).foregroundStyle(.red)
-                }
-                if let log = engines.logs[spec.id], !log.isEmpty {
-                    Button(showLog ? "Hide install log" : "Show install log") { withAnimation(.snappy) { showLog.toggle() } }
-                        .buttonStyle(.softSmall)
-                    if showLog || state.isBusy { LogView(text: String(log.suffix(4000))).frame(height: 130).transition(.opacity) }
+        @Bindable var settings = settings
+        VStack(spacing: 26) {
+            VStack(spacing: 6) {
+                Text("Mirage \(updater.currentVersion)").font(.system(size: 34, weight: .bold))
+                Text(statusText).font(.system(size: 13)).foregroundStyle(isFailed ? Stage.amber : Stage.sec)
+                    .multilineTextAlignment(.center).frame(maxWidth: 620)
+            }
+            HStack(spacing: 10) {
+                switch updater.state {
+                case .checking, .installing:
+                    ProgressView().controlSize(.small)
+                case .downloading(let fraction):
+                    StageProgress(value: fraction).frame(width: 220)
+                case .available(let update):
+                    Button("Release Notes") { NSWorkspace.shared.open(update.pageURL) }.buttonStyle(.soft)
+                    Button("Update to \(update.version)") { Task { await updater.install(update) } }.buttonStyle(.stagePrimaryLarge)
+                default:
+                    Button("Check for Updates") { Task { await updater.check() } }.buttonStyle(.soft)
                 }
             }
+            .frame(minHeight: 40)
+            SwitchCard(title: "Check for updates automatically",
+                       subtitle: "Looks at Mirage's GitHub releases when the app opens, at most twice a day. Nothing is installed without you pressing Update.",
+                       isOn: $settings.autoCheckUpdates)
+                .frame(maxWidth: 680)
         }
-        .animation(.snappy(duration: 0.3), value: state)
-        .confirmationDialog("Remove the \(spec.title) engine?", isPresented: $confirmRemove) {
-            Button("Remove", role: .destructive) { engines.uninstall(spec.id) }
-        } message: { Text("Your models stay on disk. The engine is reinstalled the next time it is needed.") }
     }
 
-    @ViewBuilder
-    private func statusTag(_ state: EngineState) -> some View {
-        switch state {
-        case .installed(let v): Tag(text: "v\(v)", symbol: "checkmark.circle.fill")
-        case .installing(let step): Tag(text: step)
-        case .notInstalled: Tag(text: "Not installed")
-        case .failed: Tag(text: "Failed", symbol: "exclamationmark.triangle.fill")
+    private var isFailed: Bool { if case .failed = updater.state { return true }; return false }
+
+    private var statusText: String {
+        switch updater.state {
+        case .idle:
+            return updater.lastChecked.map { "Last checked \(relativeDate($0))." } ?? "Not checked yet."
+        case .checking: return "Checking GitHub…"
+        case .upToDate: return "You have the latest version."
+        case .available(let u): return "Version \(u.version) is available (\(Format.bytes(u.size)))."
+        case .downloading(let f): return "Downloading… \(Int(f * 100))%"
+        case .installing: return "Installing. Mirage will reopen in a moment."
+        case .failed(let message): return message
         }
     }
 }
