@@ -148,7 +148,10 @@ final class APIServer {
     private func serve(_ http: HTTPConnection) async {
         let started = Date()
         let request: HTTPRequest
-        do { request = try await http.readRequest() } catch let failure as HTTPFailure {
+        do {
+            // Nothing beyond the headers is accepted from a caller without the key.
+            request = try await http.readRequest { head in await self.authorized(head) ? 32_000_000 : 0 }
+        } catch let failure as HTTPFailure {
             try? await http.respond(failure.status, Self.error(failure.message)); return
         } catch { return }
 
@@ -315,7 +318,8 @@ final class HTTPConnection: @unchecked Sendable {
         }
     }
 
-    func readRequest() async throws -> HTTPRequest {
+    /// `limit` gives the largest body to accept, once the headers are known.
+    func readRequest(limit: (HTTPRequest) async -> Int) async throws -> HTTPRequest {
         // A caller that connects and then says nothing is dropped.
         let timeout = Task { [connection] in try await Task.sleep(nanoseconds: 60_000_000_000); connection.cancel() }
         defer { timeout.cancel() }
@@ -340,6 +344,8 @@ final class HTTPConnection: @unchecked Sendable {
         if request.headers["transfer-encoding"] != nil { throw HTTPFailure(411, "Send the request with a Content-Length.") }
         let length = Int(request.headers["content-length"] ?? "0") ?? -1
         guard (0...32_000_000).contains(length) else { throw HTTPFailure(413, "The request is larger than 32 MB.") }
+        guard length > 0 else { return request }
+        if await limit(request) < length { return request }              // answered with 401 by the caller
         var body = Data(data[split.upperBound...])
         if body.count < length, request.headers["expect"]?.lowercased() == "100-continue" { try await send(Data("HTTP/1.1 100 Continue\r\n\r\n".utf8)) }
         while body.count < length {
