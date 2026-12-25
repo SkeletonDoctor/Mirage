@@ -25,7 +25,7 @@ final class APIServer {
     private(set) var log: [LogEntry] = []
     private(set) var key = ""
     private var listener: NWListener?
-    private var connections: [ObjectIdentifier: Task<Void, Never>] = [:]
+    private var connections: [ObjectIdentifier: HTTPConnection] = [:]
     private var activity: NSObjectProtocol?
     private let queue = DispatchQueue(label: "app.mirage.api")
 
@@ -102,7 +102,7 @@ final class APIServer {
     func stop() {
         listener?.cancel()
         listener = nil
-        connections.values.forEach { $0.cancel() }
+        connections.values.forEach { $0.close() }
         connections = [:]
         state = .off
         updateActivity()
@@ -126,12 +126,16 @@ final class APIServer {
     // MARK: Requests
 
     private func accept(_ connection: NWConnection) {
-        guard connections.count < 32, Self.isLocal(connection.endpoint) else { connection.cancel(); return }
-        let id = ObjectIdentifier(connection)
+        let http = HTTPConnection(connection)
+        // A limit per device, so one of them cannot use up every place.
+        guard state == .on, Self.isLocal(connection.endpoint), connections.count < 64,
+              connections.values.filter({ $0.client == http.client }).count < 12 else { connection.cancel(); return }
+        let id = ObjectIdentifier(http)
+        connections[id] = http
         connection.start(queue: queue)
-        connections[id] = Task { @MainActor in
-            await self.serve(HTTPConnection(connection))
-            connection.cancel()
+        Task { @MainActor in
+            await self.serve(http)
+            http.close()
             self.connections[id] = nil
         }
     }
@@ -148,7 +152,10 @@ final class APIServer {
     private func serve(_ http: HTTPConnection) async {
         let started = Date()
         let request: HTTPRequest
-        do { request = try await http.readRequest() } catch let failure as HTTPFailure {
+        do {
+            // Nothing beyond the headers is accepted from a caller without the key.
+            request = try await http.readRequest { head in self.authorized(head) ? 32_000_000 : 0 }
+        } catch let failure as HTTPFailure {
             try? await http.respond(failure.status, Self.error(failure.message)); return
         } catch { return }
 
@@ -236,7 +243,7 @@ final class APIServer {
         if let active = engine.activeRepo, active != model.repo, engine.isInUse { throw HTTPFailure(503, "Mirage is busy with another model. Try again in a moment.") }
         engine.beginRemoteRequest()
         defer { engine.endRemoteRequest() }
-        guard await engine.load(model) else {
+        guard await engine.load(model, remember: false) else {
             if case .failed(let why) = engine.state { throw HTTPFailure(503, why) }
             throw HTTPFailure(503, "The model could not be loaded.")
         }
@@ -297,6 +304,15 @@ final class HTTPConnection: @unchecked Sendable {
         } else { client = "unknown" }
     }
 
+    /// Ends the connection at once; anything waiting on it stops with an error.
+    func close() { connection.cancel() }
+
+    private func closing(after seconds: Double) -> DispatchWorkItem {
+        let item = DispatchWorkItem { [connection] in connection.cancel() }
+        DispatchQueue.global().asyncAfter(deadline: .now() + seconds, execute: item)
+        return item
+    }
+
     private func receive() async throws -> Data? {
         try await withCheckedThrowingContinuation { c in
             connection.receive(minimumIncompleteLength: 1, maximumLength: 65_536) { data, _, done, error in
@@ -308,6 +324,9 @@ final class HTTPConnection: @unchecked Sendable {
     }
 
     private func send(_ data: Data) async throws {
+        // A caller that stops reading must not keep the model busy.
+        let timeout = closing(after: 30)
+        defer { timeout.cancel() }
         try await withCheckedThrowingContinuation { (c: CheckedContinuation<Void, Error>) in
             connection.send(content: data, completion: .contentProcessed { error in
                 if let error { c.resume(throwing: error) } else { c.resume() }
@@ -315,10 +334,11 @@ final class HTTPConnection: @unchecked Sendable {
         }
     }
 
-    func readRequest() async throws -> HTTPRequest {
+    /// `limit` gives the largest body to accept, once the headers are known.
+    func readRequest(limit: @MainActor (HTTPRequest) -> Int) async throws -> HTTPRequest {
         // A caller that connects and then says nothing is dropped.
-        let timeout = Task { [connection] in try await Task.sleep(nanoseconds: 60_000_000_000); connection.cancel() }
-        defer { timeout.cancel() }
+        let headTimeout = closing(after: 10)
+        defer { headTimeout.cancel() }
         let end = Data("\r\n\r\n".utf8)
         var data = Data()
         while data.range(of: end) == nil {
@@ -331,7 +351,7 @@ final class HTTPConnection: @unchecked Sendable {
         let lines = head.components(separatedBy: "\r\n")
         let first = lines[0].split(separator: " ")
         guard first.count == 3 else { throw HTTPFailure(400, "Unreadable request.") }
-        var request = HTTPRequest(method: String(first[0]), path: String(first[1].split(separator: "?")[0]))
+        var request = HTTPRequest(method: String(first[0]), path: first[1].components(separatedBy: "?")[0])
         if request.path.count > 1, request.path.hasSuffix("/") { request.path.removeLast() }
         for line in lines.dropFirst() {
             guard let colon = line.firstIndex(of: ":") else { continue }
@@ -340,6 +360,11 @@ final class HTTPConnection: @unchecked Sendable {
         if request.headers["transfer-encoding"] != nil { throw HTTPFailure(411, "Send the request with a Content-Length.") }
         let length = Int(request.headers["content-length"] ?? "0") ?? -1
         guard (0...32_000_000).contains(length) else { throw HTTPFailure(413, "The request is larger than 32 MB.") }
+        guard length > 0 else { return request }
+        if await limit(request) < length { return request }              // answered with 401 by the caller
+        headTimeout.cancel()
+        let bodyTimeout = closing(after: 90)
+        defer { bodyTimeout.cancel() }
         var body = Data(data[split.upperBound...])
         if body.count < length, request.headers["expect"]?.lowercased() == "100-continue" { try await send(Data("HTTP/1.1 100 Continue\r\n\r\n".utf8)) }
         while body.count < length {
@@ -398,6 +423,6 @@ final class HTTPConnection: @unchecked Sendable {
             task.cancel()
         }
         defer { watcher.cancel() }
-        return try await withTaskCancellationHandler { try await task.value } onCancel: { task.cancel() }
+        return try await withTaskCancellationHandler { try await task.value } onCancel: { task.cancel(); http.close() }
     }
 }

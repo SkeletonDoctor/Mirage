@@ -47,7 +47,9 @@ enum ChatContext {
     static func estimateTokens(_ text: String) -> Int { Int((Double(text.utf8.count) / 3.5).rounded(.up)) + 4 }
 
     /// Longest share of the context older tool results may fill, in characters.
-    static func stepBudget(_ options: ChatOptions) -> Int { Int(Double(options.contextTokens) * 3.5 / 2) }
+    static func stepBudget(_ options: ChatOptions) -> Int {
+        Int(Double(options.contextTokens - min(options.maxTokens, options.contextTokens / 2)) * 3.5 * 0.6)
+    }
 
     /// A message in the form the engine expects. A reply that used tools becomes several entries:
     /// each round of calls, their results, then the final text. When the results together would crowd
@@ -80,14 +82,14 @@ enum ChatContext {
     }
 
     /// Keeps the newest messages that fit in the context length after leaving room for the reply.
-    /// The latest message is always kept. Returns the kept messages and how many were dropped.
+    /// The latest message, and the question it answers, are always kept. Returns the kept messages and how many were dropped.
     static func fit(_ messages: [ChatMessage], system: String, options: ChatOptions) -> (kept: [ChatMessage], dropped: Int) {
         let usable = max(512, options.contextTokens - min(options.maxTokens, options.contextTokens / 2) - estimateTokens(system))
         var kept: [ChatMessage] = []
         var used = 0
         for message in messages.reversed() where !message.isBlank {
             let cost = cost(message, options: options)
-            if !kept.isEmpty && used + cost > usable { break }
+            if used + cost > usable, kept.contains(where: { $0.role == "user" }) { break }
             kept.append(message)
             used += cost
         }
@@ -144,6 +146,7 @@ final class ChatStore {
     }
 
     func delete(_ id: UUID) {
+        ChatController.shared.conversationDeleted(id)
         conversations.removeAll { $0.id == id }
         if currentID == id { currentID = conversations.first?.id }
         scheduleSave()
@@ -196,6 +199,7 @@ final class ChatEngine {
 
     private var runner: ProcessRunner?
     private var loadingRepo: String?
+    private var loadID = 0
     private(set) var port = 0
     private var lastUsed = Date()
     private var housekeeping: Timer?
@@ -213,17 +217,30 @@ final class ChatEngine {
     }
 
     /// Starts the server for `model` (installing the engine first if needed) and waits until it answers.
-    func load(_ model: InstalledModel) async -> Bool {
+    ///
+    /// The load runs on its own: a caller that is cancelled only stops waiting for it, and two callers wanting
+    /// the same model (a chat here and another device) share one load. `remember` makes it the owner's chosen
+    /// model, so it is off for requests from other devices.
+    func load(_ model: InstalledModel, remember: Bool = true) async -> Bool {
+        if remember, AppSettings.shared.lastChatRepo != model.repo { AppSettings.shared.lastChatRepo = model.repo }
         if loadedRepo == model.repo, state == .ready { return true }
-        // Two callers can want the same model at once (a chat here and another device): share one load.
-        while case .loading = state, loadingRepo == model.repo {
-            try? await Task.sleep(nanoseconds: 300_000_000)
-            if state == .ready, loadedRepo == model.repo { return true }
-            if case .loading = state { continue }
-            return false
+        if loadingRepo != model.repo {
+            loadID += 1
+            loadingRepo = model.repo
+            let id = loadID
+            Task { @MainActor in
+                _ = await self.performLoad(model, id: id)
+                if self.loadID == id { self.loadingRepo = nil }
+            }
         }
-        loadingRepo = model.repo
-        defer { if loadingRepo == model.repo { loadingRepo = nil } }
+        let id = loadID
+        while loadID == id, loadingRepo != nil {
+            do { try await Task.sleep(nanoseconds: 150_000_000) } catch { return false }
+        }
+        return loadedRepo == model.repo && state == .ready
+    }
+
+    private func performLoad(_ model: InstalledModel, id: Int) async -> Bool {
         unload(reason: nil)
         notice = nil
         log = ""
@@ -243,9 +260,10 @@ final class ChatEngine {
         if !EngineManager.shared.state(.mlxLM).isInstalled {
             state = .loading("Installing the chat engine")
             guard await EngineManager.shared.ensureInstalled(.mlxLM) else {
-                state = .failed("The chat engine could not be installed. See This Mac for details.")
+                if loadID == id { state = .failed("The chat engine could not be installed. See This Mac for details.") }
                 return false
             }
+            guard loadID == id else { return false }                 // another model was asked for meanwhile
         }
         let budget = MemoryPlanner.budgetGB(override: AppSettings.shared.memoryLimitGB)
         if AppSettings.shared.autoMemory && !AppSettings.shared.unlockLimits && model.footprint.residentGB > budget * 1.1 {
@@ -329,7 +347,6 @@ final class ChatEngine {
                 loadedRepo = repo
                 state = .ready
                 lastUsed = Date()
-                AppSettings.shared.lastChatRepo = repo
                 startHousekeeping()
                 return true
             }
