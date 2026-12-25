@@ -1,10 +1,10 @@
 # Mirage
 
-A native macOS app for running AI models on your own Mac with MLX: image generation and editing, video with sound, upscaling, and chat. Nothing is sent to a server. Models download once from Hugging Face and run on the Apple Silicon GPU.
+A native macOS app for running AI models on your own Mac with MLX: image generation and editing, video with sound, upscaling, and chat. The models run entirely on your Mac. They download once from Hugging Face and use the Apple Silicon GPU.
 
 **[Download the latest release](https://github.com/SkeletonDoctor/Mirage/releases/latest)**
 
-![Mirage's Create screen with an upscaled image](docs/screenshot.jpg)
+![Mirage's Create screen with a generated image](docs/screenshot.jpg)
 
 ## Features
 
@@ -19,8 +19,6 @@ A native macOS app for running AI models on your own Mac with MLX: image generat
 - LTX-2.3 and LTX-2.5 with synchronised sound through [ltx-2-mlx](https://github.com/dgrauet/ltx-2-mlx), from text, a first-frame image or an audio track.
 - Wan 2.x through [mlx-video](https://github.com/Blaizzy/mlx-video).
 
-![A generated LTX-2.5 video playing in Mirage](docs/video.jpg)
-
 ### Upscaling
 
 - Enlarge any image, generated or imported, up to 4× with the optional SeedVR2 upscaler.
@@ -33,9 +31,37 @@ A native macOS app for running AI models on your own Mac with MLX: image generat
 - **Models → Chat** shows the refusal rate each model's author states on its card, sorts lowest first, and filters by a maximum rate and by what fits your Mac. These figures are the authors' own measurements; Mirage reads them but does not test them, and many cards give none.
 - Adjustable per-model behaviour: longest reply, context length, creativity, top-p, top-k, repetition penalty, seed, and whether the model reasons first. Conversations longer than the context length drop their oldest messages, and the chat says when that happens.
 
-![The Chat tab](docs/chat.jpg)
+![A chat that read a file and searched the web](docs/chat.jpg)
 
 ![Unlocked chat models sorted by stated refusal rate](docs/chat-models.jpg)
+
+### Tools for chats
+
+Every tool is off until you switch it on, from **Tools** in the Chat bar.
+
+| Tool | What it does | Asks first |
+|---|---|---|
+| Clock and calculator | Date, time and exact arithmetic | No |
+| Web | Searches with DuckDuckGo and reads public pages | Once the chat has seen your files or run a command |
+| Read files | Text and PDF files, only inside folders you choose | No |
+| Write files | Creates or replaces text files in those folders; the old version goes to the Trash | Yes |
+| Terminal commands | Runs commands with your own access to the Mac | Yes, every time |
+
+A card shows the exact command, file or address before you allow it, and every step stays visible in the chat. A model needs tool support in its chat template to use these.
+
+### Use from other devices
+
+**This Mac → API** lets other devices on your network use the installed chat models. It is off by default and needs a key.
+
+```bash
+curl http://<your Mac's address>:8765/v1/chat/completions \
+  -H "Authorization: Bearer <key>" -H "Content-Type: application/json" \
+  -d '{"model": "default", "messages": [{"role": "user", "content": "Hello"}]}'
+```
+
+- Works with apps that accept an OpenAI-compatible address: `/v1/models`, `/v1/chat/completions` (streaming and tool calls included) and `/v1/completions`.
+- Only devices on the local network are answered, and they cannot use the tools you switch on for your own chats.
+- Traffic is plain HTTP, so use it only on networks you trust.
 
 ### Models and downloads
 
@@ -52,7 +78,7 @@ A native macOS app for running AI models on your own Mac with MLX: image generat
 
 ### Interface
 
-- Liquid Glass design with a top toolbar and custom controls.
+- Your picture, chat or collection fills the window, with Liquid Glass controls floating over it and a toolbar on top.
 - Queue with visible waiting jobs, gallery with search and favourites, full-window image viewer, and an info panel with every setting used.
 - Light on resources: close to 0% CPU while idle in the background.
 - Updates itself: checks this repository's releases when it opens, and installs a new version in place after verifying its checksum. Nothing installs until you press Update.
@@ -79,7 +105,7 @@ The app is not notarized by Apple, so the first time you open it macOS will refu
 Scripts/build.sh --install
 ```
 
-This builds `build/Mirage.app`, copies it to `/Applications` and opens it. Use `Scripts/build.sh --open` to run it without installing, or `Scripts/make_dmg.sh` to package a DMG.
+This builds `Mirage.app` in `~/Library/Caches/mirage-build`, copies it to `/Applications` and opens it. Use `Scripts/build.sh --open` to run it without installing, or `Scripts/make_dmg.sh` to package a DMG.
 
 ## How it works
 
@@ -112,9 +138,10 @@ Developed and tested on an M5 with 16 GB. Run end to end so far:
 - image generation and editing, up to 2048 px
 - 2× upscaling
 - LTX-2.5 video with sound (1024 × 576, 4.7 s, about six minutes)
-- chat with a 4-bit 4B model (about 40 tokens a second)
+- chat with 4-bit 4B and 9B models, including tools
+- the API server, called from the same Mac over its network address
 
-Not yet run end to end: Wan video, and 3× or 4× upscaling.
+Not yet run end to end: Wan video, 3× or 4× upscaling, and the API from a second device.
 
 ## Licence
 
