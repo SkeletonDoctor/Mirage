@@ -45,6 +45,19 @@ enum SelfTest {
             print("memory while loaded: \(Format.gb(ChatEngine.shared.memoryGB))")
             ChatEngine.shared.unload(reason: nil)
             return reply.isEmpty ? 1 : 0
+        case "plain":
+            // plain <file>: the text the web tool would take from an HTML file, and how long it took.
+            guard args.count > 1, let html = try? String(contentsOfFile: args[1], encoding: .utf8) else { return 2 }
+            let t = Date(); let text = WebTools.plain(html)
+            print("\(String(format: "%.2f", Date().timeIntervalSince(t))) s, \(text.count) characters\n\(text.prefix(300))"); return 0
+        case "fit":
+            // fit: a long tool-using reply must not push its own question out of a small context.
+            var reply = ChatMessage(role: "assistant", text: "")
+            reply.steps = (0..<4).map { ToolStep(id: "\($0)", name: "read_file", arguments: "{}", result: String(repeating: "word ", count: 2000), status: .done, round: $0) }
+            var options = ChatOptions(); options.contextTokens = 4096; options.maxTokens = 4096
+            let fitted = ChatContext.fit([ChatMessage(role: "user", text: "old"), ChatMessage(role: "assistant", text: "old"), ChatMessage(role: "user", text: "QUESTION"), reply], system: "", options: options)
+            let size = fitted.kept.flatMap { ChatContext.entries($0, options: options) }.reduce(0) { $0 + (($1["content"] as? String)?.count ?? 0) }
+            print("kept: \(fitted.kept.map { $0.role + ":" + $0.text }), \(size) characters"); return fitted.kept.contains { $0.text == "QUESTION" } ? 0 : 1
         case "tool":
             // tool <name> <json arguments> [shared folder ...]: runs one tool directly.
             guard args.count > 2 else { print("tool <name> <json> [folder ...]"); return 2 }

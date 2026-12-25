@@ -18,6 +18,8 @@ final class ChatController {
     private(set) var problem: String?
     /// The tool call waiting for the user's answer.
     private(set) var request: ToolRequest?
+    /// The conversation a reply is being written in.
+    private(set) var replyingIn: UUID?
     private var task: Task<Void, Never>?
     private var answer: CheckedContinuation<Bool, Never>?
     private var allowedInChat: [UUID: Set<ChatTool>] = [:]
@@ -58,6 +60,12 @@ final class ChatController {
         reply(allow: false)
     }
 
+    /// Stops the reply, and any tool it is using, when its conversation is deleted.
+    func conversationDeleted(_ id: UUID) {
+        allowedInChat[id] = nil
+        if replyingIn == id { stop() }
+    }
+
     /// Asks the model to carry on after a reply that ran into the length limit.
     func continueReply() {
         guard task == nil else { return }
@@ -84,8 +92,9 @@ final class ChatController {
     private func respond(in id: UUID, model: InstalledModel) {
         let store = ChatStore.shared
         let settings = AppSettings.shared
+        replyingIn = id
         task = Task { @MainActor in
-            defer { task = nil; streamingID = nil; request = nil }
+            defer { task = nil; replyingIn = nil; streamingID = nil; request = nil }
             guard await ChatEngine.shared.load(model) else {
                 if case .failed(let message) = ChatEngine.shared.state { problem = message }
                 return
@@ -99,7 +108,7 @@ final class ChatController {
             var system = settings.chatSystemPrompt
             if !access.enabled.isEmpty { system += (system.isEmpty ? "" : "\n\n") + ToolAccess.guidance }
             let options = ChatOptions.current
-            var filesSeen = history.contains { $0.steps?.contains { $0.tool == .readFile || $0.tool == .runCommand } == true }
+            var filesSeen = history.contains { $0.steps?.contains { $0.tool?.seesFiles == true } == true }
             var thinking = "", pieces = 0, tokens = 0, dropped = 0
             var writing: TimeInterval = 0
             var finish: String?
@@ -150,7 +159,7 @@ final class ChatController {
                     }
                     writing += Date().timeIntervalSince(started)
                     reply.text = text
-                    if calls.isEmpty || Task.isCancelled { break }
+                    if calls.isEmpty || Task.isCancelled || round == access.maxRounds { break }
 
                     // Move what was written so far above the tool calls it led to, then run them in order.
                     reply.text = ""
@@ -178,7 +187,7 @@ final class ChatController {
                         do {
                             reply.steps![i].result = try await ToolRunner.run(step, access: access)
                             reply.steps![i].status = .done
-                            if step.tool == .readFile || step.tool == .runCommand { filesSeen = true }
+                            if step.tool?.seesFiles == true { filesSeen = true }
                         } catch {
                             reply.steps![i].result = "Error: \((error as? LocalizedError)?.errorDescription ?? error.localizedDescription)"
                             reply.steps![i].status = .failed

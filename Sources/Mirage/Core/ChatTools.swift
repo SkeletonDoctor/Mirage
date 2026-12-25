@@ -14,6 +14,8 @@ enum ChatTool: String, CaseIterable, Identifiable, Codable {
     case runCommand = "run_command"
 
     var id: String { rawValue }
+    /// Whether its result can reveal something about the user's files (names count too).
+    var seesFiles: Bool { [.listFiles, .readFile, .runCommand].contains(self) }
 }
 
 /// What the user switches on or off. Some switches cover more than one tool.
@@ -391,16 +393,19 @@ enum WebTools {
         request.setValue(agent, forHTTPHeaderField: "User-Agent")
         let config = URLSessionConfiguration.ephemeral
         config.httpShouldSetCookies = false
-        let session = URLSession(configuration: config, delegate: RedirectGuard(), delegateQueue: nil)
-        defer { session.finishTasksAndInvalidate() }
+        let guardian = SessionGuard()
+        let session = URLSession(configuration: config, delegate: guardian, delegateQueue: nil)
+        defer { session.invalidateAndCancel() }
         let (bytes, response) = try await session.bytes(for: request)
         guard let http = response as? HTTPURLResponse else { throw ToolError("No answer from \(url.host() ?? "that address").") }
         guard (200..<300).contains(http.statusCode) else { throw ToolError("\(url.host() ?? "The site") answered with error \(http.statusCode).") }
         var data = Data()
         for try await byte in bytes {
             data.append(byte)
-            if data.count >= 4_000_000 { break }
+            if data.count >= 4_000_000 { bytes.task.cancel(); break }
         }
+        // A name can point somewhere else by the time it is used. Drop anything that came from the local network.
+        guard await guardian.stayedPublic() else { throw ToolError("Addresses on this Mac or the local network are not allowed.") }
         return (data, (http.mimeType ?? "").lowercased())
     }
 
@@ -418,7 +423,24 @@ enum WebTools {
         }
     }
 
-    private final class RedirectGuard: NSObject, URLSessionTaskDelegate {
+    private final class SessionGuard: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+        private let lock = NSLock()
+        private var verdict: Bool?
+
+        func urlSession(_ session: URLSession, task: URLSessionTask, didFinishCollecting metrics: URLSessionTaskMetrics) {
+            let used = metrics.transactionMetrics.filter { !$0.isProxyConnection && $0.resourceFetchType == .networkLoad }
+            let ok = used.allSatisfy { step in step.remoteAddress.map { !NetworkAddress.isLocal(text: $0) } ?? false }
+            lock.withLock { verdict = ok }
+        }
+        /// Waits briefly for the report on where the connection really went; no report counts as no.
+        func stayedPublic() async -> Bool {
+            for _ in 0..<40 {
+                if let v = lock.withLock({ verdict }) { return v }
+                try? await Task.sleep(nanoseconds: 50_000_000)
+            }
+            return false
+        }
+
         func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
                         newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
             guard let url = request.url, ["http", "https"].contains(url.scheme?.lowercased() ?? ""), (try? WebTools.checkPublic(url)) != nil else { completionHandler(nil); return }
@@ -432,25 +454,67 @@ enum WebTools {
         return String(text[r])
     }
 
-    /// Text of an HTML page without scripts, styles or tags.
+    /// Text of an HTML page without scripts, styles or tags. One pass over the bytes, so a page built to
+    /// confuse it cannot make it slow.
     static func plain(_ html: String) -> String {
-        var s = html
-        func replace(_ pattern: String, _ with: String) { s = s.replacingOccurrences(of: pattern, with: with, options: [.regularExpression, .caseInsensitive]) }
-        replace(#"(?s)<(script|style|noscript|svg|head|nav|footer)\b.*?</\1>"#, " ")
-        replace(#"(?s)<!--.*?-->"#, " ")
-        replace(#"<(br|/p|/div|/li|/h[1-6]|/tr)[^>]*>"#, "\n")
-        replace(#"(?s)<[^>]+>"#, "")
-        for (entity, char) in ["&nbsp;": " ", "&quot;": "\"", "&#x27;": "'", "&#39;": "'", "&lt;": "<", "&gt;": ">", "&ndash;": "–", "&mdash;": "—", "&hellip;": "…", "&amp;": "&"] where entity != "&amp;" {
+        let b = Array(html.utf8.prefix(2_000_000)), n = b.count
+        let skipped: Set<String> = ["script", "style", "noscript", "svg", "head", "nav", "footer"]
+        let breaks: Set<String> = ["br", "p", "div", "li", "tr", "h1", "h2", "h3", "h4", "h5", "h6"]
+        var unclosed: Set<String> = []
+        var out: [UInt8] = []
+        out.reserveCapacity(n / 3)
+        func lower(_ c: UInt8) -> UInt8 { c >= 65 && c <= 90 ? c + 32 : c }
+        func isName(_ c: UInt8) -> Bool { (lower(c) >= 97 && lower(c) <= 122) || (c >= 48 && c <= 57) }
+        func find(_ text: String, from start: Int, wholeName: Bool = false) -> Int? {
+            let t = Array(text.utf8)
+            var k = start
+            while k + t.count <= n {
+                if lower(b[k]) == t[0], (1..<t.count).allSatisfy({ lower(b[k + $0]) == t[$0] }), !wholeName || k + t.count == n || !isName(b[k + t.count]) { return k }
+                k += 1
+            }
+            return nil
+        }
+        var i = 0
+        while i < n {
+            guard b[i] == 60 else { out.append(b[i]); i += 1; continue }                    // <
+            if i + 3 < n, b[i + 1] == 33, b[i + 2] == 45, b[i + 3] == 45 {                   // <!--
+                guard let end = find("-->", from: i + 4) else { break }
+                i = end + 3; continue
+            }
+            var k = i + 1
+            let closing = k < n && b[k] == 47
+            if closing { k += 1 }
+            let nameStart = k
+            while k < n, k - nameStart < 12, isName(b[k]) { k += 1 }
+            if k == nameStart, k >= n || (b[k] != 33 && b[k] != 63) { out.append(60); i += 1; continue }     // a plain "<"
+            let name = String(decoding: b[nameStart..<k].map(lower), as: UTF8.self)
+            if !closing, skipped.contains(name), !unclosed.contains(name) {
+                if let end = find("</" + name, from: k, wholeName: true) { i = end; out.append(32); continue }
+                unclosed.insert(name)
+            }
+            guard let end = b[k...].firstIndex(of: 62) else { break }                       // >
+            if breaks.contains(name), closing || name == "br" { out.append(10) }
+            i = end + 1
+        }
+        var s = String(decoding: out, as: UTF8.self)
+        for (entity, char) in ["&nbsp;": " ", "&quot;": "\"", "&#x27;": "'", "&#39;": "'", "&lt;": "<", "&gt;": ">", "&ndash;": "–", "&mdash;": "—", "&hellip;": "…"] {
             s = s.replacingOccurrences(of: entity, with: char)
         }
         s = s.replacingOccurrences(of: "&amp;", with: "&")
-        replace(#"[ \t\r]+"#, " ")
-        replace(#" ?\n[ \n]*"#, "\n")
+        s = s.replacingOccurrences(of: "[ \t\r]+", with: " ", options: .regularExpression)
+        s = s.replacingOccurrences(of: " ?\n[ \n]*", with: "\n", options: .regularExpression)
         return s.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 }
 
 enum NetworkAddress {
+    static func isLocal(text: String) -> Bool {
+        let bare = text.components(separatedBy: "%")[0]
+        var v4 = in_addr(), v6 = in6_addr()
+        if inet_pton(AF_INET, bare, &v4) == 1 { return isLocal(v4: UInt32(bigEndian: v4.s_addr)) }
+        if inet_pton(AF_INET6, bare, &v6) == 1 { return isLocal(v6: withUnsafeBytes(of: v6) { Array($0) }) }
+        return true
+    }
     /// True for loopback, private, link-local and similar ranges, in IPv4 and IPv6.
     static func isLocal(_ address: UnsafePointer<sockaddr>?) -> Bool {
         guard let address else { return true }
