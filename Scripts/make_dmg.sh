@@ -6,10 +6,10 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 Scripts/build.sh
-APP="build/Mirage.app"
+APP="$HOME/Library/Caches/mirage-build/Mirage.app"
 VERSION=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$APP/Contents/Info.plist")
 DMG="build/Mirage-$VERSION.dmg"
-STAGE="build/dmg-stage"
+STAGE="$HOME/Library/Caches/mirage-build/dmg-stage"
 
 rm -rf "$STAGE" "$DMG"
 mkdir -p "$STAGE"

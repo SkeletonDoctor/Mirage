@@ -5,7 +5,10 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 swift build -c release --arch arm64
-APP="build/Mirage.app"
+# Assembled outside the project: iCloud tags files on a synced Desktop, and codesign refuses tagged bundles.
+STAGE="$HOME/Library/Caches/mirage-build"
+APP="$STAGE/Mirage.app"
+mkdir -p build "$STAGE"
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 BIN="$(swift build -c release --arch arm64 --show-bin-path)"
@@ -43,7 +46,8 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 </dict></plist>
 PLIST
 
-codesign --force --sign - "$APP" >/dev/null 2>&1
+xattr -cr "$APP"
+codesign --force --sign - "$APP"
 echo "Built $APP"
 if [ "${1:-}" = "--open" ]; then open "$APP"; fi
 if [ "${1:-}" = "--install" ]; then
